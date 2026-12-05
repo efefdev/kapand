@@ -264,7 +264,7 @@ The full analysis is in [docs/PROTOCOL.md](docs/PROTOCOL.md), section 9. The sho
 ## Coexistence
 
 - **Anything that runs `nft flush ruleset`.** That deletes every table, kapand's included. Debian's stock `/etc/nftables.conf` starts with it, so reloading `nftables.service` does this. kapand checks its table every 3 seconds, reinstalls it if it is gone or altered, and reports an `error` event (sent as an alert by default). Protected ports are reachable during that gap and open grants are lost, so remove the cause: `kapan doctor` warns when it finds `flush ruleset` in the nftables config.
-- **Docker.** Published ports that you protect are covered, because kapand matches before Docker's DNAT, on the host port. Traffic to a container's own address is routed, not addressed to the host, and is not filtered. `kapan doctor` reports when it sees Docker.
+- **Docker.** Published ports that you protect are covered, because kapand matches before Docker's DNAT, on the host port. This is tested with an equivalent DNAT rule, not with Docker's own chains. Traffic to a container's own address is routed, not addressed to the host, and is not filtered. `kapan doctor` reports when it sees Docker.
 - **Tailscale, WireGuard and other VPN interfaces.** Interface traffic is filtered like any other. List the interfaces you trust in `firewall.trusted_interfaces` (for example `["tailscale0"]`); then everything arriving on them bypasses SPA. `kapan doctor` lists tunnel and bridge interfaces that are not trusted. If you want to hide the WireGuard port itself, protect `udp/51820` and knock before the tunnel comes up.
 - **UFW, firewalld and other firewalls.** As above, kapand can only subtract. Allow each protected port there as well (`ufw allow 22/tcp`, or `firewall-cmd --permanent --add-port=22/tcp && firewall-cmd --reload`). `kapan doctor` warns about a default-drop input policy, firewalld and legacy iptables rules.
 - **Proxmox and other hypervisors.** kapand filters only traffic addressed to the host's own addresses, for example the Proxmox web interface on 8006 or SSH to the host. Traffic routed or bridged to guests is not filtered, whatever the protected list says. Protect the guests with their own firewalls.
@@ -293,6 +293,14 @@ make e2e
 ```
 
 It installs packages and writes `/etc/kapand` inside the container, so never run `test/e2e/run.sh` directly on a machine you care about.
+
+The end-to-end test also covers a published port: a DNAT rule forwards a host port to a service in another namespace, as `docker run -p` does, and the test checks that the port is hidden until a knock. Docker itself is not part of the test.
+
+The lock-out safety path has its own test, which boots a container with systemd as PID 1 and checks start, rollback on timeout, an unconfirmed reboot (the host comes back without kapand), a failed start, a confirmed reboot (kapand comes back), and the watchdog:
+
+```sh
+make systemd-test
+```
 
 The wire protocol is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md) precisely enough to write another client.
 
