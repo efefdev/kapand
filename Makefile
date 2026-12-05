@@ -6,7 +6,7 @@ GOARCH =
 VERSION =
 MODULE = github.com/efefdev/kapand
 
-.PHONY: build test vet fmt e2e clean
+.PHONY: build test vet fmt e2e systemd-test clean
 
 # KAPAND_DOCKER_FLAGS carries the settings into scripts/go.sh's container; plain go ignores it.
 build:
@@ -34,6 +34,10 @@ fmt:
 e2e:
 	docker run --rm --privileged -v "$(CURDIR)":/src -v kapand-gomod:/go/pkg/mod \
 		-v kapand-gocache:/root/.cache/go-build -w /src golang:1.26 sh test/e2e/run.sh
+
+# Runs the start/rollback/confirm/reboot test in a throwaway container with systemd as PID 1.
+systemd-test:
+	sh test/systemd/run.sh
 
 clean:
 	rm -rf bin dist
