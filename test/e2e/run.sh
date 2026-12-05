@@ -40,6 +40,32 @@ sleep 0.5
 can $S4 2222 || fail "service on 2222 not reachable before kapand"
 ok "2222 reachable before kapand starts"
 
+say "published port: DNAT 9090 to a container namespace (what docker run -p does)"
+ip netns add ctr
+ip link add veth-k type veth peer name veth-ctr
+ip link set veth-ctr netns ctr
+ip addr add 172.31.99.1/24 dev veth-k; ip link set veth-k up
+ip netns exec ctr ip addr add 172.31.99.2/24 dev veth-ctr
+ip netns exec ctr ip link set veth-ctr up; ip netns exec ctr ip link set lo up
+ip netns exec ctr ip route add default via 172.31.99.1
+sysctl -qw net.ipv4.ip_forward=1
+# No masquerade: the container's default route is the server, so replies come back through conntrack.
+nft -f - <<'EOF2'
+table ip e2e_nat {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		tcp dport 9090 counter dnat to 172.31.99.2:8081
+	}
+}
+EOF2
+ip netns exec ctr listener 8081 &
+sleep 0.5
+dnat_pkts() { nft list chain ip e2e_nat prerouting | sed -n 's/.*counter packets \([0-9]*\).*/\1/p'; }
+can $S4 9090 || fail "DNAT to the container does not work before kapand"
+[ "$(dnat_pkts)" -gt 0 ] || fail "DNAT rule did not count the connection"
+if ss -ltn | grep -q ':9090 '; then fail "something on the host listens on 9090"; fi
+ok "9090 reaches the container through DNAT before kapand starts"
+
 say "kapan init (with the kapand service user, as install.sh would create it)"
 useradd --system --no-create-home --shell /usr/sbin/nologin kapand
 mkdir -p /etc/kapand
@@ -50,6 +76,10 @@ default_grant = "3s"
 [[protected]]
 port = "tcp/2222"
 name = "test"
+
+[[protected]]
+port = "tcp/9090"
+name = "published"
 
 [tarpit]
 enabled = true
@@ -68,7 +98,7 @@ ok "server key $SERVER_KEY"
 say "client keys and profiles"
 CLIENT_KEY=$(cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan keygen | sed -n 's/^Public key: //p')
 [ -n "$CLIENT_KEY" ] || fail "keygen printed no public key"
-kapan client add alice "$CLIENT_KEY" -allow tcp/2222 | sed 's/^/   /'
+kapan client add alice "$CLIENT_KEY" -allow tcp/2222,tcp/9090 | sed 's/^/   /'
 cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan profile add v4 -host $S4 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
 cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan profile add v6 -host $S6 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
 cli env HOME=/tmp/mallory XDG_CONFIG_HOME=/tmp/mallory/.config kapan keygen >/dev/null
@@ -138,6 +168,27 @@ say "IPv6 knock"
 cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v6 | sed 's/^/   /'
 can $S6 2222 || fail "port not open after an IPv6 knock"
 ok "IPv6 2222 open for $C6"
+
+say "a published (DNAT) port is hidden before NAT and opens with a knock"
+nft list table inet kapand | grep -n 'fib daddr\|9090' | sed 's/^/   /' || true
+N0=$(dnat_pkts)
+can $S4 9090 && fail "published port 9090 reachable without a knock"
+[ "$(dnat_pkts)" = "$N0" ] || fail "a connection to 9090 got past kapand to the DNAT rule without a knock"
+ok "9090 closed without a knock, DNAT rule never reached"
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v4 -open tcp/9090 | sed 's/^/   /'
+can $S4 9090 || fail "published port 9090 not open after a knock"
+[ "$(dnat_pkts)" -gt "$N0" ] || fail "9090 opened but the DNAT rule did not count it"
+ok "9090 open after a knock, connection went through DNAT to the container"
+can $S4 2222 && fail "a grant for 9090 opened 2222"
+ok "grant for 9090 does not open 2222"
+sleep 4.5
+can $S4 9090 && fail "published port 9090 still open after the grant expired"
+ok "9090 closed again after 3s"
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v4 >/dev/null
+can $S4 2222 || fail "2222 not open after its own grant"
+can $S4 9090 && fail "a grant for 2222 opened 9090"
+ok "grant for 2222 does not open 9090"
+sleep 4.5
 
 say "the table comes back if something else deletes it"
 nft flush ruleset
