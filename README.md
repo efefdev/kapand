@@ -68,7 +68,7 @@ packet --> [kapand: prerouting, -150] --> DNAT --> your other rules (UFW, firewa
 
 ## Requirements
 
-- Linux with nftables (the kernel's nf_tables, with NFLOG; the `nft` tool is optional but useful). Kernel 4.10 or newer should work; it has been tested on kernel 7.0 only.
+- Linux with nftables (the kernel's nf_tables, with NFLOG; the `nft` tool is optional but useful). Kernel 4.10 or newer should work; it has been tested on kernels 6.8 (Ubuntu 24.04, alongside UFW) and 7.0.
 - systemd. It runs the service and the timer for the lock-out rollback. Without systemd you can run `kapand` yourself, but `kapan start` will not work.
 - To build: Go 1.26, or Docker (see Development).
 - Your hosting provider's own firewall, if there is one, must allow inbound UDP on the SPA port.
@@ -298,7 +298,7 @@ The wire protocol is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md) precisely
 
 ## Status
 
-This is v0.1. It is new, it has not been audited, and it has been tested on one kernel (7.0). The cryptography is the Noise framework with standard primitives and the packet format is documented, but no outside party has reviewed the code. Do not make kapand your only line of defence, keep console access to your machines, and use the rollback when you first turn it on.
+This is v0.1. It is new, it has not been audited, and it has been tested on two kernels (6.8 and 7.0) and one distribution (Ubuntu 24.04). The cryptography is the Noise framework with standard primitives and the packet format is documented, but no outside party has reviewed the code. Do not make kapand your only line of defence, keep console access to your machines, and use the rollback when you first turn it on.
 
 ## License
 
