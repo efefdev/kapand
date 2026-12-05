@@ -49,6 +49,11 @@ ip netns exec ctr ip addr add 172.31.99.2/24 dev veth-ctr
 ip netns exec ctr ip link set veth-ctr up; ip netns exec ctr ip link set lo up
 ip netns exec ctr ip route add default via 172.31.99.1
 sysctl -qw net.ipv4.ip_forward=1
+# A host firewall may drop forwarded traffic by default (Docker sets the FORWARD policy to drop).
+if command -v iptables >/dev/null 2>&1; then
+	iptables -I FORWARD -i veth-s -o veth-k -j ACCEPT
+	iptables -I FORWARD -i veth-k -o veth-s -j ACCEPT
+fi
 # No masquerade: the container's default route is the server, so replies come back through conntrack.
 nft -f - <<'EOF2'
 table ip e2e_nat {
