@@ -39,10 +39,17 @@ jobs:
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o bin/darwin-arm64/ ./cmd/kapan
 
   privileged:
-    name: privileged and end-to-end tests
-    runs-on: ubuntu-latest
+    name: privileged and end-to-end tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: kernel version
+        run: uname -r
 
       - uses: actions/setup-go@v5
         with:
@@ -63,3 +70,13 @@ jobs:
       # Modifies the system (apt, /etc/kapand, /usr/local/bin): only for a throwaway VM; use `make e2e` locally.
       - name: end-to-end test
         run: sudo -E env "PATH=$PATH" sh test/e2e/run.sh
+
+  systemd:
+    name: start, rollback, confirm and reboot under systemd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Runs in a throwaway container with systemd as PID 1.
+      - name: systemd test
+        run: sh test/systemd/run.sh
