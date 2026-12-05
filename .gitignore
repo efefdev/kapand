@@ -1,0 +1,8 @@
+/dist/
+/bin/
+*.test
+*.out
+.DS_Store
+# never commit real keys or local config
+*.key
+/config.toml
