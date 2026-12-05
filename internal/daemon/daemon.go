@@ -218,9 +218,8 @@ func Run(ctx context.Context, o Options) error {
 		start("tarpit", func() error { return d.tarpit.Run(ctx) })
 	}
 
-	start("ipc", func() error {
-		return ipc.NewServer(cfg.IPC.Socket, d, d.bus, log).Run(ctx)
-	})
+	control := ipc.NewServer(cfg.IPC.Socket, d, d.bus, log)
+	start("ipc", func() error { return control.Run(ctx) })
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -238,15 +237,30 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 
+	waiting := []<-chan struct{}{listening, control.Ready()}
+	if d.tarpit != nil {
+		waiting = append(waiting, d.tarpit.Ready())
+	}
+	for _, ready := range waiting {
+		select {
+		case <-ready:
+		case err := <-errc:
+			cancel()
+			wg.Wait()
+			return err
+		case <-ctx.Done():
+			wg.Wait()
+			return nil
+		}
+	}
+	// A component that failed to bind closes its ready channel just before
+	// reporting the error; give that error a moment to arrive.
 	select {
-	case <-listening:
 	case err := <-errc:
 		cancel()
 		wg.Wait()
 		return err
-	case <-ctx.Done():
-		wg.Wait()
-		return nil
+	case <-time.After(100 * time.Millisecond):
 	}
 
 	log.Info("kapand started",

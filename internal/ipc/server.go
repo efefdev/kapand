@@ -43,6 +43,7 @@ type Server struct {
 	// Limits; fields rather than constants so tests can shrink them.
 	maxLine        int
 	maxConns       int
+	maxSubscribers int
 	idleTimeout    time.Duration
 	writeTimeout   time.Duration
 	requestTimeout time.Duration
@@ -52,6 +53,7 @@ type Server struct {
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
+	subs  int // connections currently streaming events
 }
 
 // NewServer returns a server that will listen on path. bus may be nil, in which case "subscribe" answers with an error.
@@ -61,13 +63,16 @@ func NewServer(path string, backend Backend, bus *events.Bus, log *slog.Logger) 
 	}
 	return &Server{
 		path: path, backend: backend, bus: bus, log: log,
-		maxLine: defaultMaxLine, maxConns: defaultMaxConns,
+		maxLine: defaultMaxLine, maxConns: defaultMaxConns, maxSubscribers: defaultMaxConns / 2,
 		idleTimeout: defaultIdleTimeout, writeTimeout: defaultWriteTimeout,
 		requestTimeout: defaultRequestTimeout,
 		ready:          make(chan struct{}),
 		conns:          make(map[net.Conn]struct{}),
 	}
 }
+
+// Ready is closed once the socket accepts connections.
+func (s *Server) Ready() <-chan struct{} { return s.ready }
 
 // Run listens and serves until ctx is done, then closes every client, removes the socket file and returns nil.
 func (s *Server) Run(ctx context.Context) error {
@@ -212,6 +217,22 @@ func (s *Server) untrack(conn net.Conn) {
 	s.mu.Unlock()
 }
 
+func (s *Server) acquireSub() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.subs >= s.maxSubscribers {
+		return false
+	}
+	s.subs++
+	return true
+}
+
+func (s *Server) releaseSub() {
+	s.mu.Lock()
+	s.subs--
+	s.mu.Unlock()
+}
+
 func (s *Server) closeAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -262,6 +283,13 @@ func (s *Server) serve(ctx context.Context, conn net.Conn) {
 			continue
 		}
 		if req.Op == opSubscribe {
+			if !s.acquireSub() {
+				if s.reply(conn, response{Error: "too many subscribers"}) != nil {
+					return
+				}
+				continue
+			}
+			defer s.releaseSub()
 			s.stream(ctx, conn, br)
 			return
 		}
