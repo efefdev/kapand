@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/efefdev/kapand/internal/events"
 	"github.com/efefdev/kapand/internal/model"
+	"github.com/efefdev/kapand/internal/tui/loop"
 )
 
 var (
@@ -33,43 +33,43 @@ func (fakeSource) Events(context.Context) (<-chan events.Event, error) {
 
 func newTestDash(w, h int) dashboard {
 	d := newDashboard(context.Background(), fakeSource{})
-	return send(d, tea.WindowSizeMsg{Width: w, Height: h})
+	return send(d, loop.WindowSizeMsg{Width: w, Height: h})
 }
 
-func send(d dashboard, msg tea.Msg) dashboard {
+func send(d dashboard, msg loop.Msg) dashboard {
 	m, _ := d.Update(msg)
 	return m.(dashboard)
 }
 
-func sendCmd(d dashboard, msg tea.Msg) (dashboard, tea.Cmd) {
+func sendCmd(d dashboard, msg loop.Msg) (dashboard, loop.Cmd) {
 	m, cmd := d.Update(msg)
 	return m.(dashboard), cmd
 }
 
-func key(s string) tea.KeyMsg {
+func key(s string) loop.KeyMsg {
 	switch s {
 	case "tab":
-		return tea.KeyMsg{Type: tea.KeyTab}
+		return loop.KeyMsg{Type: loop.KeyTab}
 	case "shift+tab":
-		return tea.KeyMsg{Type: tea.KeyShiftTab}
+		return loop.KeyMsg{Type: loop.KeyShiftTab}
 	case "up":
-		return tea.KeyMsg{Type: tea.KeyUp}
+		return loop.KeyMsg{Type: loop.KeyUp}
 	case "down":
-		return tea.KeyMsg{Type: tea.KeyDown}
+		return loop.KeyMsg{Type: loop.KeyDown}
 	case "pgup":
-		return tea.KeyMsg{Type: tea.KeyPgUp}
+		return loop.KeyMsg{Type: loop.KeyPgUp}
 	case "pgdown":
-		return tea.KeyMsg{Type: tea.KeyPgDown}
+		return loop.KeyMsg{Type: loop.KeyPgDown}
 	case "home":
-		return tea.KeyMsg{Type: tea.KeyHome}
+		return loop.KeyMsg{Type: loop.KeyHome}
 	case "end":
-		return tea.KeyMsg{Type: tea.KeyEnd}
+		return loop.KeyMsg{Type: loop.KeyEnd}
 	case "esc":
-		return tea.KeyMsg{Type: tea.KeyEsc}
+		return loop.KeyMsg{Type: loop.KeyEsc}
 	case "ctrl+c":
-		return tea.KeyMsg{Type: tea.KeyCtrlC}
+		return loop.KeyMsg{Type: loop.KeyCtrlC}
 	}
-	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
+	return loop.KeyMsg{Type: loop.KeyRunes, Runes: []rune(s)}
 }
 
 func sampleStatus(nGrants, nTarpit int) model.Status {
@@ -292,7 +292,7 @@ func TestResubscribeAfterRecovery(t *testing.T) {
 		t.Fatal("closed stream should clear subscribed")
 	}
 	d = send(d, statusMsg{err: errors.New("down")})
-	var cmd tea.Cmd
+	var cmd loop.Cmd
 	d, cmd = sendCmd(d, statusMsg{st: sampleStatus(0, 0), at: localT0})
 	if cmd == nil || !d.subscribing {
 		t.Fatal("recovery should re-subscribe to events")
@@ -480,7 +480,7 @@ func TestQuitKeys(t *testing.T) {
 		if cmd == nil {
 			t.Fatalf("%s: no command", k)
 		}
-		if _, ok := cmd().(tea.QuitMsg); !ok {
+		if _, ok := cmd().(loop.QuitMsg); !ok {
 			t.Errorf("%s did not quit", k)
 		}
 	}

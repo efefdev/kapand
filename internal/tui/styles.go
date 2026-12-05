@@ -1,6 +1,19 @@
 package tui
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"os"
+
+	"github.com/charmbracelet/lipgloss"
+)
+
+// darkRenderer takes its colour profile from the environment (TERM, COLORTERM, NO_COLOR). The
+// background is fixed to dark so lipgloss never queries the terminal, which stalls on consoles that
+// do not answer.
+func darkRenderer() *lipgloss.Renderer {
+	r := lipgloss.NewRenderer(os.Stdout)
+	r.SetHasDarkBackground(true)
+	return r
+}
 
 type styles struct {
 	accent lipgloss.Style

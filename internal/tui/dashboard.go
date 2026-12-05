@@ -4,10 +4,9 @@ import (
 	"context"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/efefdev/kapand/internal/events"
 	"github.com/efefdev/kapand/internal/model"
+	"github.com/efefdev/kapand/internal/tui/loop"
 )
 
 const (
@@ -45,7 +44,7 @@ type (
 	eventsClosedMsg struct{ ch <-chan events.Event }
 )
 
-// dashboard is the bubbletea model. Time arithmetic uses the daemon's clock (Status.Now) plus local elapsed time,
+// dashboard is the loop.Model behind `kapan tui`. Time arithmetic uses the daemon's clock (Status.Now) plus local elapsed time,
 // so clock offsets never show as wrong countdowns.
 type dashboard struct {
 	ctx    context.Context
@@ -79,23 +78,23 @@ func newDashboard(ctx context.Context, src Source) dashboard {
 	return dashboard{
 		ctx:         ctx,
 		src:         src,
-		styles:      newStyles(lipgloss.DefaultRenderer()),
+		styles:      newStyles(darkRenderer()),
 		inflight:    true,
 		subscribing: true,
 	}
 }
 
-func (d dashboard) Init() tea.Cmd {
-	return tea.Batch(d.pollCmd(), d.subscribeCmd(), tickCmd())
+func (d dashboard) Init() loop.Cmd {
+	return loop.Batch(d.pollCmd(), d.subscribeCmd(), tickCmd())
 }
 
-func tickCmd() tea.Cmd {
-	return tea.Tick(tickEvery, func(t time.Time) tea.Msg { return tickMsg(t) })
+func tickCmd() loop.Cmd {
+	return loop.Tick(tickEvery, func(t time.Time) loop.Msg { return tickMsg(t) })
 }
 
-func (d dashboard) pollCmd() tea.Cmd {
+func (d dashboard) pollCmd() loop.Cmd {
 	ctx, src := d.ctx, d.src
-	return func() tea.Msg {
+	return func() loop.Msg {
 		ctx, cancel := context.WithTimeout(ctx, pollTimout)
 		defer cancel()
 		st, err := src.Status(ctx)
@@ -103,9 +102,9 @@ func (d dashboard) pollCmd() tea.Cmd {
 	}
 }
 
-func (d dashboard) subscribeCmd() tea.Cmd {
+func (d dashboard) subscribeCmd() loop.Cmd {
 	ctx, src := d.ctx, d.src
-	return func() tea.Msg {
+	return func() loop.Msg {
 		ch, err := src.Events(ctx)
 		if err != nil {
 			return eventsErrMsg{err: err}
@@ -115,9 +114,9 @@ func (d dashboard) subscribeCmd() tea.Cmd {
 }
 
 // waitEvent also watches ctx so the goroutine does not outlive the program when the source never closes.
-func (d dashboard) waitEvent(ch <-chan events.Event) tea.Cmd {
+func (d dashboard) waitEvent(ch <-chan events.Event) loop.Cmd {
 	ctx := d.ctx
-	return func() tea.Msg {
+	return func() loop.Msg {
 		select {
 		case ev, ok := <-ch:
 			if !ok {
@@ -130,16 +129,16 @@ func (d dashboard) waitEvent(ch <-chan events.Event) tea.Cmd {
 	}
 }
 
-func (d dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (d dashboard) Update(msg loop.Msg) (loop.Model, loop.Cmd) {
 	switch msg := msg.(type) {
-	case tea.WindowSizeMsg:
+	case loop.WindowSizeMsg:
 		d.width, d.height = msg.Width, msg.Height
 		d.clampScroll()
 		return d, nil
 
 	case tickMsg:
 		d.local = time.Time(msg)
-		cmds := []tea.Cmd{tickCmd()}
+		cmds := []loop.Cmd{tickCmd()}
 		if !d.inflight {
 			due := true
 			if d.err != nil {
@@ -155,7 +154,7 @@ func (d dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			d.subscribing = true
 			cmds = append(cmds, d.subscribeCmd())
 		}
-		return d, tea.Batch(cmds...)
+		return d, loop.Batch(cmds...)
 
 	case statusMsg:
 		d.inflight = false
@@ -202,13 +201,13 @@ func (d dashboard) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return d, nil
 
-	case tea.KeyMsg:
+	case loop.KeyMsg:
 		return d.handleKey(msg)
 	}
 	return d, nil
 }
 
-func (d dashboard) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (d dashboard) handleKey(msg loop.KeyMsg) (loop.Model, loop.Cmd) {
 	key := msg.String()
 	if d.help && key == "esc" {
 		d.help = false
@@ -216,7 +215,7 @@ func (d dashboard) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch key {
 	case "q", "ctrl+c", "esc":
-		return d, tea.Quit
+		return d, loop.Quit
 	case "?":
 		d.help = !d.help
 	case "tab":
@@ -292,4 +291,4 @@ func (d dashboard) daemonNow() time.Time {
 	return d.st.Now.Add(d.local.Sub(d.recvAt))
 }
 
-var _ tea.Model = dashboard{}
+var _ loop.Model = dashboard{}

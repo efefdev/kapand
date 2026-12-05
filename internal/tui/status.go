@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/efefdev/kapand/internal/model"
 )
@@ -17,7 +16,7 @@ const statusTopN = 10
 func RenderStatus(st model.Status, width int, color bool) string {
 	sty := plainStyles()
 	if color {
-		sty = newStyles(lipgloss.DefaultRenderer())
+		sty = newStyles(darkRenderer())
 	}
 	now := st.Now
 	var lines []string

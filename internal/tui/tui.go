@@ -4,10 +4,12 @@ package tui
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/efefdev/kapand/internal/events"
 	"github.com/efefdev/kapand/internal/model"
+	"github.com/efefdev/kapand/internal/tui/loop"
 )
 
 // Source is where the dashboard gets its data (implemented by the IPC client).
@@ -18,10 +20,13 @@ type Source interface {
 
 // Run shows the full-screen dashboard until the user quits or ctx is cancelled; transient daemon errors do not end it.
 func Run(ctx context.Context, src Source) error {
-	p := tea.NewProgram(newDashboard(ctx, src), tea.WithContext(ctx), tea.WithAltScreen())
-	_, err := p.Run()
-	if err != nil && ctx.Err() != nil {
-		// Cancellation surfaces as ErrProgramKilled; it is the requested stop, not a failure.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err := loop.Run(ctx, newDashboard(ctx, src))
+	switch {
+	case errors.Is(err, loop.ErrNotTerminal):
+		return fmt.Errorf("the dashboard needs an interactive terminal (%w); use kapan status instead", err)
+	case errors.Is(err, loop.ErrInterrupted), err != nil && ctx.Err() != nil:
 		return nil
 	}
 	return err
