@@ -328,6 +328,68 @@ func TestConnectionLimit(t *testing.T) {
 	}
 }
 
+func TestSubscriberLimit(t *testing.T) {
+	h := newHarness(t, func(s *Server) { s.maxConns = 4; s.maxSubscribers = 2 })
+	time.Sleep(50 * time.Millisecond)
+	base := runtime.NumGoroutine()
+
+	subscribe := func() (*rawConn, response) {
+		r := h.raw(t)
+		r.send(t, `{"op":"subscribe"}`+"\n")
+		return r, r.recv(t)
+	}
+	a, resp := subscribe()
+	if !resp.OK {
+		t.Fatalf("first subscribe: %+v", resp)
+	}
+	b, resp := subscribe()
+	if !resp.OK {
+		t.Fatalf("second subscribe: %+v", resp)
+	}
+	c, resp := subscribe()
+	if resp.OK || resp.Error != "too many subscribers" {
+		t.Fatalf("third subscribe: %+v", resp)
+	}
+	c.send(t, `{"op":"hello"}`+"\n")
+	if !c.recv(t).OK {
+		t.Fatal("refused connection should stay usable")
+	}
+	d := h.client(t)
+	if err := d.Reload(context.Background()); err != nil {
+		t.Fatalf("request while streams are held: %v", err)
+	}
+
+	a.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.send(t, `{"op":"subscribe"}`+"\n")
+		if c.recv(t).OK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("subscriber slot never freed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	h.cancel()
+	select {
+	case <-h.done:
+		h.done <- nil
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	b.expectClosed(t)
+	c.expectClosed(t)
+	waitGoroutines(t, base)
+	h.srv.mu.Lock()
+	n := h.srv.subs
+	h.srv.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("subscriber count after shutdown = %d", n)
+	}
+}
+
 func TestSocketMode(t *testing.T) {
 	h := newHarness(t, nil)
 	fi, err := os.Stat(h.path)

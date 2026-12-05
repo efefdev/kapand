@@ -4,8 +4,9 @@
 // # Wire protocol (version 1)
 //
 // Each message is one JSON object on a single line ending in a newline. Client lines are at most 64 KiB,
-// at most 32 connections are served at once and a connection silent for 30 s is closed; breaking a limit
-// yields an error response and a close. Unknown request fields are ignored; an unknown "op" is an error.
+// at most 32 connections are served at once (at most 16 of them subscribed) and a connection that is not
+// subscribed and silent for 30 s is closed; exceeding a line or connection limit yields an error response and a
+// close, exceeding the subscriber limit an error response only. Unknown request fields are ignored; an unknown "op" is an error.
 // Every request gets exactly one response, in order, and the connection stays usable after an error:
 //
 //	{"v":1, "ok":true,  ...op specific fields}
