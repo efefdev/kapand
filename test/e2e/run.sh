@@ -66,13 +66,13 @@ SERVER_KEY=$(sed -n 's/^Server public key: //p' /tmp/init.out)
 ok "server key $SERVER_KEY"
 
 say "client keys and profiles"
-CLIENT_KEY=$(cli env HOME=/tmp/alice kapan keygen | sed -n 's/^Public key: //p')
+CLIENT_KEY=$(cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan keygen | sed -n 's/^Public key: //p')
 [ -n "$CLIENT_KEY" ] || fail "keygen printed no public key"
 kapan client add alice "$CLIENT_KEY" -allow tcp/2222 | sed 's/^/   /'
-cli env HOME=/tmp/alice kapan profile add v4 -host $S4 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
-cli env HOME=/tmp/alice kapan profile add v6 -host $S6 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
-cli env HOME=/tmp/mallory kapan keygen >/dev/null
-cli env HOME=/tmp/mallory kapan profile add v4 -host $S4 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan profile add v4 -host $S4 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan profile add v6 -host $S6 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
+cli env HOME=/tmp/mallory XDG_CONFIG_HOME=/tmp/mallory/.config kapan keygen >/dev/null
+cli env HOME=/tmp/mallory XDG_CONFIG_HOME=/tmp/mallory/.config kapan profile add v4 -host $S4 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
 kapan doctor | sed 's/^/   /' || true
 
 say "file ownership: the service user can read what it needs and change nothing"
@@ -113,12 +113,12 @@ if cli sh -c 'printf x | nc -u -w 2 '$S4' 62201' 2>&1 | grep -qi refused; then f
 ok "garbage to udp/62201 is silently dropped"
 
 say "an unenrolled key cannot open the port"
-if cli env HOME=/tmp/mallory kapan knock v4 >/tmp/mallory.out 2>&1; then fail "unenrolled key was accepted"; fi
+if cli env HOME=/tmp/mallory XDG_CONFIG_HOME=/tmp/mallory/.config kapan knock v4 >/tmp/mallory.out 2>&1; then fail "unenrolled key was accepted"; fi
 can $S4 2222 && fail "port open after a knock from an unenrolled key"
 ok "rejected"
 
 say "a valid knock opens the port for the knocker only, and only for a while"
-cli env HOME=/tmp/alice kapan knock v4 | sed 's/^/   /'
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v4 | sed 's/^/   /'
 can $S4 2222 || fail "port not open after a valid knock"
 ok "IPv4 2222 open for $C4"
 can $S6 2222 && fail "an IPv4 grant opened the port over IPv6"
@@ -135,7 +135,7 @@ kill -0 $HELD 2>/dev/null || fail "the established connection was cut when the g
 ok "connection opened during the grant survived the expiry"
 
 say "IPv6 knock"
-cli env HOME=/tmp/alice kapan knock v6 | sed 's/^/   /'
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v6 | sed 's/^/   /'
 can $S6 2222 || fail "port not open after an IPv6 knock"
 ok "IPv6 2222 open for $C6"
 
@@ -148,7 +148,7 @@ grep -q 'has been reinstalled' /tmp/kapand.log || fail "restoring the table was 
 ok "reinstalled within 5s, 2222 closed again, logged"
 
 say "revoke"
-cli env HOME=/tmp/alice kapan knock v4 -for 60s >/dev/null
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v4 -for 60s >/dev/null
 can $S4 2222 || fail "port not open after knock (-for 60s)"
 kapan revoke $C4 tcp/2222 | sed 's/^/   /'
 can $S4 2222 && fail "port still open after revoke"
@@ -157,14 +157,14 @@ if kapan revoke $C4 tcp/2222 >/dev/null 2>&1; then fail "revoking a grant that d
 ok "revoking a grant that does not exist is an error"
 
 say "wrong port: a key cannot open a port it is not allowed"
-if cli env HOME=/tmp/alice kapan knock v4 -open tcp/8000 -no-wait >/dev/null 2>&1; then :; fi
+if cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v4 -open tcp/8000 -no-wait >/dev/null 2>&1; then :; fi
 grep -q 'not protected\|not permitted\|ErrNot' /tmp/kapand.log || grep -q 'knock rejected' /tmp/kapand.log || fail "no rejection logged for a disallowed port"
 ok "refused and logged"
 
 say "reload picks up a new key without a restart"
-MKEY=$(cli env HOME=/tmp/mallory kapan keygen | sed -n 's/^Public key: //p')
+MKEY=$(cli env HOME=/tmp/mallory XDG_CONFIG_HOME=/tmp/mallory/.config kapan keygen | sed -n 's/^Public key: //p')
 kapan client add mallory "$MKEY" -allow tcp/2222 | sed 's/^/   /'
-cli env HOME=/tmp/mallory kapan knock v4 >/dev/null || fail "newly enrolled key was not accepted after reload"
+cli env HOME=/tmp/mallory XDG_CONFIG_HOME=/tmp/mallory/.config kapan knock v4 >/dev/null || fail "newly enrolled key was not accepted after reload"
 ok "new key works"
 kapan client remove mallory | sed 's/^/   /'
 
@@ -181,8 +181,8 @@ say "a replayed knock is refused"
 # Same packet twice: capture one knock off the wire, then send it again.
 cli sh -c "timeout 3 nc -u -l 62999 > /tmp/captured.bin" &
 sleep 0.3
-cli env HOME=/tmp/alice kapan profile add cap -host $C4 -spa-port 62999 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
-cli env HOME=/tmp/alice kapan knock cap -no-wait >/dev/null
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan profile add cap -host $C4 -spa-port 62999 -server-key "$SERVER_KEY" -open tcp/2222 >/dev/null
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock cap -no-wait >/dev/null
 wait $! 2>/dev/null || true
 [ "$(wc -c < /tmp/captured.bin)" = 128 ] || fail "captured knock is $(wc -c < /tmp/captured.bin) bytes, want 128"
 ok "a knock is exactly 128 bytes on the wire"
