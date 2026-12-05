@@ -1,0 +1,156 @@
+# kapand example configuration.
+#
+# Copy to /etc/kapand/config.toml. Every key is shown with its default; keys
+# that are optional or have no sensible default are commented out.
+#
+# If you add a Telegram bot token or a webhook URL below, restrict the file to
+# owner root, group kapand (the daemon's group):
+#   chown root:kapand /etc/kapand/config.toml && chmod 640 /etc/kapand/config.toml
+# kapand refuses to start with a secret in a file that others can access or
+# that the group can write.
+
+# ---------------------------------------------------------------------------
+# Single Packet Authorization
+# ---------------------------------------------------------------------------
+[spa]
+# UDP port knocks are sent to. Nothing ever answers on it; the kernel copies
+# the packets to the daemon. It cannot also be listed under [[protected]].
+port = 62201
+
+# NFLOG group the kernel copies knock packets to.
+nflog_group = 42
+
+# Knocks per second the kernel hands to the daemon; the rest are dropped before
+# any cryptography runs. Lower values blunt floods, but a burst of legitimate
+# knocks may be dropped too. Range 1..10000.
+rate_limit = 20
+
+# Clock skew accepted either way between client and server. A smaller window
+# narrows the replay opportunity but needs better-synchronised clocks.
+# Range 1s..5m.
+time_window = "30s"
+
+# Grant length when the client asks for 0 seconds.
+default_grant = "30s"
+
+# Hard cap on any grant, whatever the client asks for. At most 65535s (the
+# knock carries the length in 16 bits) and not shorter than default_grant.
+max_grant = "1h"
+
+# The server's private key, and the directory with one public-key file per
+# client. Both must be absolute paths; the key must be readable only by the
+# kapand service user (mode 0400 or 0600).
+server_key_file = "/etc/kapand/server.key"
+keys_dir = "/etc/kapand/keys.d"
+
+# Reject knocks that do not embed the client's own address. This stops someone
+# who captures a knock from opening the port for a different address, but it
+# breaks clients behind NAT, which cannot know their public address.
+require_bind_ip = false
+
+# ---------------------------------------------------------------------------
+# Firewall (nftables)
+# ---------------------------------------------------------------------------
+[firewall]
+# Name of the nftables table kapand owns (family inet). kapand creates and
+# deletes only this table. Letters, digits and '_'; at most 32 characters.
+table = "kapand"
+
+# !!! SET AT LEAST ONE of trusted_interfaces / static_allow BEFORE `kapan start`.
+# !!! Without either, a lost key or a broken knock client locks you out of every
+# !!! protected port, with no way back in except the console.
+# Lock-out safety net: traffic from these interfaces and source prefixes is
+# never filtered. Loopback ("lo") is always trusted and need not be listed.
+# Setting at least one of the two is strongly recommended, so a broken key or
+# a lost knock client does not cost you the machine. The trade-off: everything
+# that can reach you through them bypasses SPA, so list only networks you trust.
+#trusted_interfaces = ["tailscale0"]
+#static_allow = ["192.0.2.0/24", "2001:db8::/32"]
+
+# ---------------------------------------------------------------------------
+# Protected ports: closed to everyone until a valid knock opens them for the
+# knocker's address. Written "tcp/22", "udp/51820", or just "22" for tcp.
+# An empty list is legal (a tarpit-only setup) but then SPA protects nothing.
+# ---------------------------------------------------------------------------
+[[protected]]
+port = "tcp/22"
+name = "ssh"
+
+# Example of a second entry, left disabled so kapand never closes a service you
+# did not ask about (uncomment to protect WireGuard as well):
+# [[protected]]
+# port = "udp/51820"
+# name = "wireguard"
+
+# ---------------------------------------------------------------------------
+# Tarpit: fake services that hold scanners and brute-forcers in slow
+# connections. Off by default.
+# ---------------------------------------------------------------------------
+[tarpit]
+enabled = false
+
+# Total connections held, and the share one source address may take. Each
+# held connection costs a file descriptor and a little memory.
+max_conns = 4096
+max_per_ip = 8
+
+# Pause between drips to one connection. Longer wastes more of the attacker's
+# time per byte of ours; very long values may be cut by NAT or middleboxes.
+interval = "10s"
+
+# Drop a connection after this long; "0s" holds until the peer gives up. Must
+# be "0s" or at least interval.
+max_hold = "0s"
+
+# Emit a tarpit_pressure event when the tarpit is this full (0 < ratio <= 1).
+pressure_ratio = 0.8
+
+# Address the trap ports bind to. Empty means all addresses, IPv4 and IPv6.
+#listen = "192.0.2.10"
+
+# Trap ports. Modes: "ssh" (endless banner), "http" (endless headers),
+# "drip" (random bytes). A trap port must not be a protected tcp port: the
+# trap would shadow the real service. Port 22 is protected above, hence 2222.
+[[tarpit.trap]]
+port = 2222
+mode = "ssh"
+
+[[tarpit.trap]]
+port = 8080
+mode = "http"
+
+[[tarpit.trap]]
+port = 3389
+mode = "drip"
+
+# ---------------------------------------------------------------------------
+# Control socket used by the kapan CLI and TUI. Access is by file permissions.
+# ---------------------------------------------------------------------------
+[ipc]
+socket = "/run/kapand/kapand.sock"
+
+# ---------------------------------------------------------------------------
+# Alerts
+# ---------------------------------------------------------------------------
+[alert]
+# Event kinds to alert on. Empty (or absent) selects the built-in default set.
+# Known kinds: daemon_started, daemon_stopping, grant_issued, grant_revoked,
+# spa_rejected, spa_replay, tarpit_opened, tarpit_closed, tarpit_pressure,
+# config_reloaded, error. Chatty kinds (tarpit_opened, spa_rejected) can bury
+# the useful ones on an internet-facing host.
+#events = ["grant_issued", "spa_replay", "tarpit_pressure", "error"]
+
+# Minimum gap between two alerts of the same kind and source address (or, for
+# events that name a client such as spa_replay, of the same kind and client).
+cooldown = "5m"
+
+# POST every alert as JSON to this URL (http or https; prefer https). The URL
+# may contain a token, so it counts as a secret: chmod 640 this file (root:kapand).
+[alert.webhook]
+#url = "https://hooks.example.com/kapand"
+
+# Send alerts through a Telegram bot. Set both keys or neither. The token is a
+# secret: chmod 640 this file (root:kapand).
+[alert.telegram]
+#bot_token = "123456:replace-with-your-bot-token"
+#chat_id = "123456789"
