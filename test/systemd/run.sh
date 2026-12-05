@@ -41,7 +41,7 @@ reboot()  { docker restart -t 20 "$NAME" >/dev/null; booted || fail "container d
 say "building binaries and the systemd image"
 docker run --rm -v "$root":/src -v "$work":/out -v kapand-gomod:/go/pkg/mod \
 	-v kapand-gocache:/root/.cache/go-build -w /src -e CGO_ENABLED=0 golang:1.26 \
-	go build -trimpath -o /out/ ./cmd/kapand ./cmd/kapan ./test/e2e/listener
+	go build -trimpath -buildvcs=false -o /out/ ./cmd/kapand ./cmd/kapan ./test/e2e/listener
 docker build -q -t "$IMAGE" - >/dev/null <<'EOF'
 FROM ubuntu:24.04
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
