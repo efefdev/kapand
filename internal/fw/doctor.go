@@ -250,7 +250,7 @@ func otherFirewalls(c *nftables.Conn, n *normalized, tables []*nftables.Table, d
 			switch *ch.Hooknum {
 			case *nftables.ChainHookInput:
 				out = append(out, Finding{Severity: Warn, Title: "Another firewall drops incoming traffic by default",
-					Detail: fmt.Sprintf("%s has policy drop. Each protected port (%s) must also be allowed there (e.g. `ufw allow 22/tcp`), or granted clients are still dropped.", where, ports)})
+					Detail: fmt.Sprintf("%s has policy drop. Each protected port (%s) must also be allowed there (with UFW: `ufw allow <port>/<proto>`), or granted clients are still dropped.", where, ports)})
 			case *nftables.ChainHookForward:
 				if docker {
 					out = append(out, Finding{Severity: Info, Title: "Forwarded traffic is dropped by default",
