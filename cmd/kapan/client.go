@@ -21,9 +21,13 @@ import (
 	"github.com/efefdev/kapand/internal/keys"
 	"github.com/efefdev/kapand/internal/model"
 	"github.com/efefdev/kapand/internal/spa"
+	"github.com/efefdev/kapand/internal/stun"
 )
 
-const defaultSPAPort = 62201
+const (
+	defaultSPAPort = 62201
+	defaultSTUN    = "stun.cloudflare.com:3478"
+)
 
 // profile is a server this machine knocks on, stored as <config dir>/kapan/profiles/<name>.toml.
 type profile struct {
@@ -32,7 +36,8 @@ type profile struct {
 	ServerKey keys.PublicKey `toml:"server_key"`
 	Open      model.PortSpec `toml:"open"`     // port to ask for by default
 	Duration  string         `toml:"duration"` // "" = the server's default
-	Bind      string         `toml:"bind"`     // "", "auto" or an address
+	Bind      string         `toml:"bind"`     // "", "auto", "public" or an address
+	STUN      string         `toml:"stun"`     // host:port for bind = "public"; "" = defaultSTUN
 }
 
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -133,7 +138,8 @@ func cmdProfile(args []string) error {
 		spaPort := fl.Uint("spa-port", defaultSPAPort, "the server's knock port (spa.port)")
 		open := fl.String("open", "tcp/22", "port to open by default")
 		duration := fl.Duration("for", 0, "how long to ask for by default (0 = the server's default)")
-		bind := fl.String("bind", "", `bind knocks to an address: "auto" (this machine's outgoing address; breaks behind NAT) or an IP`)
+		bind := fl.String("bind", "", `bind knocks to an address: "auto" (this machine's outgoing address; breaks behind NAT), "public" (the public address a STUN server sees; contacts the -stun server) or an IP`)
+		stunServer := fl.String("stun", "", "STUN server host:port for -bind public (default "+defaultSTUN+")")
 		pos, err := parseArgs(fl, args[1:])
 		if err != nil {
 			return err
@@ -146,7 +152,7 @@ func cmdProfile(args []string) error {
 		if !nameRE.MatchString(name) {
 			return usageErr("invalid profile name %q (letters, digits, . _ -)", name)
 		}
-		p := profile{Host: *host, Bind: *bind}
+		p := profile{Host: *host, Bind: *bind, STUN: *stunServer}
 		if p.ServerKey, err = keys.ParsePublicKey(*serverKey); err != nil {
 			return fmt.Errorf("-server-key: %w", err)
 		}
@@ -157,10 +163,16 @@ func cmdProfile(args []string) error {
 		if p.Open, err = model.ParsePortSpec(*open); err != nil {
 			return fmt.Errorf("-open: %w", err)
 		}
+		if err := checkDuration(*duration); err != nil {
+			return err
+		}
 		if *duration != 0 {
 			p.Duration = duration.String()
 		}
 		if err := checkBind(p.Bind); err != nil {
+			return err
+		}
+		if err := checkSTUN(p.STUN); err != nil {
 			return err
 		}
 
@@ -207,15 +219,46 @@ func loadProfile(name string) (profile, error) {
 	if err := p.ServerKey.Validate(); err != nil {
 		return p, fmt.Errorf("%s: server_key: %w", path, err)
 	}
+	if p.Duration != "" {
+		d, err := time.ParseDuration(p.Duration)
+		if err == nil {
+			err = checkDuration(d)
+		}
+		if err != nil {
+			return p, fmt.Errorf("%s: duration %q must be whole seconds, at most 65535s", path, p.Duration)
+		}
+	}
 	return p, nil
 }
 
 func checkBind(s string) error {
-	if s == "" || s == "auto" {
+	if s == "" || s == "auto" || s == "public" {
 		return nil
 	}
 	if _, err := netip.ParseAddr(s); err != nil {
-		return usageErr(`-bind must be "auto" or an IP address`)
+		return usageErr(`-bind must be "auto", "public" or an IP address`)
+	}
+	return nil
+}
+
+// checkDuration rejects what the knock format cannot carry; rounding down to 0 would silently request the server default.
+func checkDuration(d time.Duration) error {
+	if d < 0 || d%time.Second != 0 || d > 65535*time.Second {
+		return usageErr("-for must be a whole number of seconds, at most 65535 (got %s)", d)
+	}
+	return nil
+}
+
+func checkSTUN(s string) error {
+	if s == "" {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || host == "" {
+		return usageErr("-stun must be host:port")
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return usageErr("-stun port must be 1-65535")
 	}
 	return nil
 }
@@ -224,7 +267,8 @@ func cmdKnock(ctx context.Context, args []string) error {
 	fl := newFlags("knock", "knock <profile> [flags]")
 	open := fl.String("open", "", "port to open, e.g. tcp/22 (default: the profile's)")
 	duration := fl.Duration("for", 0, "how long to ask for, in whole seconds; 0 = the server's default (default: the profile's)")
-	bind := fl.String("bind", "", `"auto", an IP address, or "" for none (default: the profile's)`)
+	bind := fl.String("bind", "", `"auto", "public" (asks the -stun server for this network's public address), an IP address, or "" for none (default: the profile's)`)
+	stunServer := fl.String("stun", "", "STUN server host:port for -bind public (default: the profile's, else "+defaultSTUN+")")
 	noWait := fl.Bool("no-wait", false, "do not check that the port opened (the check makes one TCP connection to it, which the service may log)")
 	pos, err := parseArgs(fl, args)
 	if err != nil {
@@ -256,9 +300,8 @@ func cmdKnock(ctx context.Context, args []string) error {
 			return fmt.Errorf("profile duration: %w", err)
 		}
 	}
-	if req.Duration < 0 || req.Duration%time.Second != 0 {
-		// Rounding down to 0 would silently request the server default.
-		return usageErr("-for must be a whole number of seconds (got %s)", req.Duration)
+	if err := checkDuration(req.Duration); err != nil {
+		return err
 	}
 	bindTo := p.Bind
 	if given["bind"] {
@@ -266,6 +309,19 @@ func cmdKnock(ctx context.Context, args []string) error {
 	}
 	if err := checkBind(bindTo); err != nil {
 		return err
+	}
+	stunAddr := p.STUN
+	if given["stun"] {
+		if bindTo != "public" {
+			return usageErr("-stun only applies with -bind public")
+		}
+		stunAddr = *stunServer
+	}
+	if err := checkSTUN(stunAddr); err != nil {
+		return err
+	}
+	if stunAddr == "" {
+		stunAddr = defaultSTUN
 	}
 
 	keyPath, err := clientKeyPath()
@@ -293,6 +349,23 @@ func cmdKnock(ctx context.Context, args []string) error {
 	case "":
 	case "auto":
 		req.BindAddr = conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
+	case "public":
+		// Query over the knock's address family so the result is the source the server will see.
+		network := "udp6"
+		if server.Is4() {
+			network = "udp4"
+		}
+		pub, err := stun.Discover(ctx, network, stunAddr)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("-bind public: finding the public address with %s: %w", stunAddr, err)
+		}
+		if pub.Is4() != server.Is4() {
+			return fmt.Errorf("-bind public: %s returned %s, which is not the knock's address family", stunAddr, pub)
+		}
+		req.BindAddr = pub
 	default:
 		req.BindAddr, _ = netip.ParseAddr(bindTo)
 	}
@@ -325,10 +398,16 @@ func cmdKnock(ctx context.Context, args []string) error {
 			return ctx.Err()
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("knock sent, but %s on %s did not open.\n"+
-				"The server never says why. Usual causes: this machine's clock is off, the key is not enrolled\n"+
-				"or may not open this port, a firewall in between drops UDP %d, or -bind does not match the\n"+
-				"address the server sees. `journalctl -u kapand` on the server shows the reason", req.Port, server, p.SPAPort)
+			note := ""
+			if bindTo == "public" {
+				note = "\n- with -bind public, a symmetric NAT or a different path for the knock than for STUN gives a wrong address"
+			}
+			return fmt.Errorf("knock sent, but %s on %s did not open. The server never says why. Check:\n"+
+				"- this machine's clock\n"+
+				"- the key is enrolled and allowed to open this port\n"+
+				"- a firewall drops UDP %d\n"+
+				"- -bind matches the address the server sees%s\n"+
+				"`journalctl -u kapand` on the server shows the reason", req.Port, server, p.SPAPort, note)
 		}
 	}
 }
