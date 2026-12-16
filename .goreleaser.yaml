@@ -1,0 +1,135 @@
+version: 2
+
+project_name: kapand
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: kapand
+    main: ./cmd/kapand
+    binary: kapand
+    goos: [linux]
+    goarch: [amd64, arm64]
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/efefdev/kapand/internal/version.Version={{.Version}}
+
+  - id: kapan-linux
+    main: ./cmd/kapan
+    binary: kapan
+    goos: [linux]
+    goarch: [amd64, arm64]
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/efefdev/kapand/internal/version.Version={{.Version}}
+
+  - id: kapan-darwin
+    main: ./cmd/kapan
+    binary: kapan
+    goos: [darwin]
+    goarch: [amd64, arm64]
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/efefdev/kapand/internal/version.Version={{.Version}}
+
+archives:
+  - id: server
+    ids: [kapand, kapan-linux]
+    name_template: "kapand_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    wrap_in_directory: true
+    files:
+      - LICENSE
+      - README.md
+      - config.example.toml
+      - src: packaging/kapand.service
+        dst: packaging/kapand.service
+      - src: packaging/install.sh
+        dst: packaging/install.sh
+        info:
+          mode: 0755
+
+  - id: client
+    ids: [kapan-darwin]
+    name_template: "kapan_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    wrap_in_directory: true
+    files:
+      - LICENSE
+      - README.md
+
+nfpms:
+  - id: kapand
+    package_name: kapand
+    ids: [kapand, kapan-linux]
+    file_name_template: "{{ .PackageName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    vendor: efefdev
+    maintainer: efefdev <227778634+efefdev@users.noreply.github.com>
+    homepage: https://github.com/efefdev/kapand
+    description: Single Packet Authorization and tarpit daemon with a terminal client.
+    license: MIT
+    formats: [deb, rpm]
+    bindir: /usr/local/bin
+    dependencies:
+      - systemd
+    recommends:
+      - nftables
+    contents:
+      - src: packaging/kapand.service
+        dst: /usr/lib/systemd/system/kapand.service
+        file_info:
+          mode: 0644
+      - src: config.example.toml
+        dst: /usr/share/doc/kapand/config.example.toml
+        file_info:
+          mode: 0644
+    scripts:
+      preinstall: packaging/scripts/preinstall.sh
+      postinstall: packaging/scripts/postinstall.sh
+      preremove: packaging/scripts/preremove.sh
+      postremove: packaging/scripts/postremove.sh
+
+checksum:
+  name_template: SHA256SUMS
+  algorithm: sha256
+
+changelog:
+  use: git
+  sort: asc
+  abbrev: 7
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\([[:word:]]+\))?!?:.+$'
+      order: 0
+    - title: Bug fixes
+      regexp: '^.*?fix(\([[:word:]]+\))?!?:.+$'
+      order: 1
+    - title: Performance
+      regexp: '^.*?perf(\([[:word:]]+\))?!?:.+$'
+      order: 2
+    - title: Other
+      order: 999
+  filters:
+    exclude:
+      - '^docs?(\([[:word:]]+\))?:'
+      - '^test(\([[:word:]]+\))?:'
+      - '^ci(\([[:word:]]+\))?:'
+      - '^chore(\([[:word:]]+\))?:'
+      - '^Merge '
+
+release:
+  github:
+    owner: efefdev
+    name: kapand
+  prerelease: auto

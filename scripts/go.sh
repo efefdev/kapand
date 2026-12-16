@@ -8,4 +8,5 @@ exec docker run --rm ${KAPAND_DOCKER_FLAGS:-} \
 	-v "$root":/src \
 	-v kapand-gomod:/go/pkg/mod \
 	-v kapand-gocache:/root/.cache/go-build \
+	-e GOFLAGS=-buildvcs=false \
 	-w /src golang:1.26 go "$@"
