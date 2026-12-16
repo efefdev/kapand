@@ -30,6 +30,7 @@ import (
 	"github.com/efefdev/kapand/internal/nflog"
 	"github.com/efefdev/kapand/internal/spa"
 	"github.com/efefdev/kapand/internal/tarpit"
+	"golang.org/x/sys/unix"
 )
 
 // Options configures Run.
@@ -48,6 +49,10 @@ const maxGrantsPerClient = 256
 // guardInterval is how often the firewall table is checked; it bounds exposure if something else deletes it.
 const guardInterval = 3 * time.Second
 
+// fdReserve is the descriptors kept free of the tarpit for netlink, the control socket, NFLOG and logging,
+// so a full tarpit cannot starve knocks and grants.
+const fdReserve = 256
+
 // noiseGap is the minimum time between log lines or events about one client; a replayer chooses the packet rate.
 const noiseGap = 10 * time.Second
 
@@ -57,6 +62,7 @@ type grantKey struct {
 }
 
 // owner records which client holds a grant, for status and the per-client cap.
+// A shared grant belongs to the client whose valid knock refreshed it last.
 type owner struct {
 	client  string
 	expires time.Time
@@ -86,6 +92,21 @@ func (t *throttle) allow(key string) (ok bool, skipped int) {
 	return true, skipped
 }
 
+// firewall is the part of *fw.Firewall the daemon uses.
+type firewall interface {
+	Apply() error
+	Grant(addr netip.Addr, port model.PortSpec, ttl time.Duration) error
+	RevokeGrant(addr netip.Addr, port model.PortSpec) (bool, error)
+	Grants() ([]model.Grant, error)
+	Dropped() (uint64, error)
+	Intact() (bool, error)
+	Close() error
+}
+
+func newFirewall(spec fw.Spec, log *slog.Logger) (firewall, error) {
+	return fw.New(spec, log)
+}
+
 type daemon struct {
 	log     *slog.Logger
 	version string
@@ -98,13 +119,16 @@ type daemon struct {
 
 	noise *throttle
 
-	// reloadMu serialises reloads from SIGHUP and the control socket.
-	reloadMu sync.Mutex
+	// newFirewall builds the firewall for a reloaded configuration.
+	newFirewall func(fw.Spec, *slog.Logger) (firewall, error)
+
+	// reloading serialises reloads from SIGHUP and the control socket; a channel so a waiter can give up.
+	reloading chan struct{}
 
 	// mu guards the fields below and every use of fw, so a grant cannot land in a table being replaced.
 	mu        sync.Mutex
 	cfg       *config.Config
-	fw        *fw.Firewall
+	fw        firewall
 	owners    map[grantKey]owner
 	perClient map[string]int // live grants per client name
 	lastPrune time.Time
@@ -131,11 +155,11 @@ func Run(ctx context.Context, o Options) error {
 	}
 	serverKey, err := keys.LoadPrivateKey(cfg.SPA.ServerKeyFile)
 	if err != nil {
-		return fmt.Errorf("server key: %w (run `kapan init` to create one)", err)
+		return fmt.Errorf("%w (run `kapan init` to create one)", err)
 	}
 	store, err := keys.LoadDir(cfg.SPA.KeysDir)
 	if err != nil {
-		return fmt.Errorf("client keys: %w", err)
+		return err
 	}
 	if store.Len() == 0 {
 		log.Warn("no client keys enrolled: nobody can open a protected port", "keys_dir", cfg.SPA.KeysDir)
@@ -143,28 +167,35 @@ func Run(ctx context.Context, o Options) error {
 	if len(cfg.Protected) == 0 {
 		log.Warn("no protected ports configured")
 	}
-
-	firewall, err := fw.New(fw.SpecFromConfig(cfg), log)
-	if err != nil {
-		return fmt.Errorf("firewall: %w", err)
+	if cfg.Tarpit.Enabled {
+		if err := checkFDBudget(cfg.Tarpit.MaxConns, fdReserve+len(cfg.Tarpit.Traps)); err != nil {
+			return err
+		}
 	}
-	if err := firewall.Apply(); err != nil {
-		firewall.Close()
-		return fmt.Errorf("firewall: %w", err)
+
+	table, err := newFirewall(fw.SpecFromConfig(cfg), log)
+	if err != nil {
+		return prefixed("fw", err)
+	}
+	if err := table.Apply(); err != nil {
+		table.Close()
+		return prefixed("fw", err)
 	}
 
 	d := &daemon{
-		log:       log,
-		version:   o.Version,
-		cfgPath:   o.ConfigPath,
-		started:   time.Now(),
-		bus:       events.New(),
-		verifier:  spa.NewVerifier(serverKey, store, spaOptions(cfg)),
-		noise:     newThrottle(),
-		cfg:       cfg,
-		fw:        firewall,
-		owners:    make(map[grantKey]owner),
-		perClient: make(map[string]int),
+		log:         log,
+		version:     o.Version,
+		cfgPath:     o.ConfigPath,
+		started:     time.Now(),
+		bus:         events.New(),
+		verifier:    spa.NewVerifier(serverKey, store, spaOptions(cfg)),
+		noise:       newThrottle(),
+		newFirewall: newFirewall,
+		reloading:   make(chan struct{}, 1),
+		cfg:         cfg,
+		fw:          table,
+		owners:      make(map[grantKey]owner),
+		perClient:   make(map[string]int),
 	}
 	d.spaPort.Store(uint32(cfg.SPA.Port))
 	defer func() {
@@ -184,7 +215,7 @@ func Run(ctx context.Context, o Options) error {
 		go func() {
 			defer wg.Done()
 			if err := fn(); err != nil && ctx.Err() == nil {
-				errc <- fmt.Errorf("%s: %w", name, err)
+				errc <- prefixed(name, err)
 			}
 		}()
 	}
@@ -193,12 +224,11 @@ func Run(ctx context.Context, o Options) error {
 	alerter := alert.New(cfg.Alert, log)
 	alertDone := make(chan struct{})
 	if alerter.Enabled() {
+		sub := d.bus.Subscribe(alert.SubscriptionBuffer)
 		go func() {
 			defer close(alertDone)
-			alerter.Run(ctx, d.bus)
+			alerter.Run(ctx, sub)
 		}()
-		// Best-effort wait for the subscription.
-		time.Sleep(50 * time.Millisecond)
 	} else {
 		close(alertDone)
 	}
@@ -231,7 +261,7 @@ func Run(ctx context.Context, o Options) error {
 				return
 			case <-hup:
 				if err := d.Reload(ctx); err != nil {
-					log.Error("reload failed; keeping the previous configuration", "err", err)
+					logError(log, "reload failed; keeping the previous configuration", err)
 				}
 			}
 		}
@@ -241,26 +271,11 @@ func Run(ctx context.Context, o Options) error {
 	if d.tarpit != nil {
 		waiting = append(waiting, d.tarpit.Ready())
 	}
-	for _, ready := range waiting {
-		select {
-		case <-ready:
-		case err := <-errc:
-			cancel()
-			wg.Wait()
-			return err
-		case <-ctx.Done():
-			wg.Wait()
-			return nil
-		}
-	}
-	// A component that failed to bind closes its ready channel just before
-	// reporting the error; give that error a moment to arrive.
-	select {
-	case err := <-errc:
+	if ready, err := waitReady(ctx, errc, waiting...); !ready {
 		cancel()
 		wg.Wait()
+		<-alertDone
 		return err
-	case <-time.After(100 * time.Millisecond):
 	}
 
 	log.Info("kapand started",
@@ -270,7 +285,7 @@ func Run(ctx context.Context, o Options) error {
 		"clients", store.Len(),
 		"tarpit", cfg.Tarpit.Enabled)
 	d.bus.Publish(events.Event{Kind: events.DaemonStarted, Detail: "version " + o.Version})
-	sdNotify("READY=1")
+	d.notify("READY=1")
 	go d.guard(ctx)
 
 	var runErr error
@@ -281,13 +296,68 @@ func Run(ctx context.Context, o Options) error {
 		d.bus.Publish(events.Event{Kind: events.Error, Detail: runErr.Error()})
 	}
 
-	sdNotify("STOPPING=1")
+	d.notify("STOPPING=1")
 	d.bus.Publish(events.Event{Kind: events.DaemonStopping, Detail: "protected ports stay closed while kapand is down"})
 	cancel()
 	wg.Wait()
 	<-alertDone
 	log.Info("kapand stopped")
 	return runErr
+}
+
+// waitReady waits for every ready channel. It reports false with the component's error if one fails first,
+// or false with a nil error if ctx ends first.
+func waitReady(ctx context.Context, errc <-chan error, ready ...<-chan struct{}) (bool, error) {
+	for _, r := range ready {
+		select {
+		case <-r:
+		case err := <-errc:
+			return false, err
+		case <-ctx.Done():
+			return false, nil
+		}
+	}
+	// select picks among ready cases at random, so an error reported alongside the last ready signal may still be queued.
+	select {
+	case err := <-errc:
+		return false, err
+	default:
+		return true, nil
+	}
+}
+
+// prefixed adds name to err unless the error text already starts with it.
+func prefixed(name string, err error) error {
+	if strings.HasPrefix(err.Error(), name+": ") {
+		return err
+	}
+	return fmt.Errorf("%s: %w", name, err)
+}
+
+// logError logs err, giving each configuration problem its own line.
+func logError(log *slog.Logger, msg string, err error) {
+	problems := config.Problems(err)
+	if len(problems) == 0 {
+		log.Error(msg, "err", err)
+		return
+	}
+	summary, _, _ := strings.Cut(err.Error(), "\n")
+	log.Error(msg, "err", strings.TrimSuffix(summary, ":"))
+	for _, p := range problems {
+		log.Error(msg, "problem", p.Error())
+	}
+}
+
+// LogError logs err as kapand's exit reason, one line per configuration problem.
+func LogError(log *slog.Logger, err error) { logError(log, "kapand exiting", err) }
+
+// notify sends a state to systemd, logging failures at most once per noiseGap.
+func (d *daemon) notify(state string) {
+	if err := sdNotify(state); err != nil {
+		if ok, skipped := d.noise.allow("sdnotify"); ok {
+			d.log.Warn("systemd notification failed", "state", state, "err", err, "suppressed", skipped)
+		}
+	}
 }
 
 func spaOptions(cfg *config.Config) spa.Options {
@@ -329,29 +399,7 @@ func (d *daemon) handlePacket(p nflog.Packet) {
 		return
 	}
 
-	now := time.Now()
-	key := grantKey{dec.Addr, dec.Port}
-	d.mu.Lock()
-	d.pruneOwnersLocked(now)
-	prev, held := d.owners[key]
-	refresh := held && prev.client == dec.Client
-	overCap := !refresh && d.perClient[dec.Client] >= maxGrantsPerClient
-	if !overCap {
-		err = d.fw.Grant(dec.Addr, dec.Port, dec.TTL)
-		if err == nil {
-			if held {
-				d.perClient[prev.client]--
-			}
-			expires := now.Add(dec.TTL)
-			if refresh && prev.expires.After(expires) {
-				expires = prev.expires // the firewall never shortens a grant
-			}
-			d.owners[key] = owner{client: dec.Client, expires: expires}
-			d.perClient[dec.Client]++
-		}
-	}
-	d.mu.Unlock()
-
+	overCap, err := d.grant(dec, time.Now())
 	if overCap {
 		d.rejected.Add(1)
 		if ok, skipped := d.noise.allow("cap:" + dec.Client); ok {
@@ -373,6 +421,29 @@ func (d *daemon) handlePacket(p nflog.Packet) {
 	d.accepted.Add(1)
 	d.log.Info("port opened", "client", dec.Client, "addr", dec.Addr, "port", dec.Port, "ttl", dec.TTL)
 	d.bus.Publish(events.Event{Kind: events.GrantIssued, Addr: dec.Addr, Port: dec.Port, Client: dec.Client, Detail: "for " + dec.TTL.String()})
+}
+
+// grant opens the port for a verified knock and records its owner, unless the client is at its grant cap.
+func (d *daemon) grant(dec spa.Decision, now time.Time) (overCap bool, err error) {
+	key := grantKey{dec.Addr, dec.Port}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pruneOwnersLocked(now)
+	prev, held := d.owners[key]
+	if (!held || prev.client != dec.Client) && d.perClient[dec.Client] >= maxGrantsPerClient {
+		return true, nil
+	}
+	if err := d.fw.Grant(dec.Addr, dec.Port, dec.TTL); err != nil {
+		return false, err
+	}
+	expires := now.Add(dec.TTL)
+	if held && prev.expires.After(expires) {
+		expires = prev.expires // the firewall never shortens a grant, whoever refreshes it
+	}
+	d.dropOwnerLocked(key)
+	d.owners[key] = owner{client: dec.Client, expires: expires}
+	d.perClient[dec.Client]++
+	return false, nil
 }
 
 func (d *daemon) reject(src netip.Addr, err error) {
@@ -439,32 +510,33 @@ func rejectReason(err error) string {
 	return "rejected"
 }
 
-// Status implements ipc.Backend.
+// Status implements ipc.Backend. The kernel answers the netlink dumps synchronously, so they are not tied to ctx.
 func (d *daemon) Status(ctx context.Context) (model.Status, error) {
-	d.mu.Lock()
-	cfg := d.cfg
-	grants, err := d.fw.Grants()
-	var dropped uint64
-	if err == nil {
-		dropped, err = d.fw.Dropped()
+	if err := ctx.Err(); err != nil {
+		return model.Status{}, err
 	}
-	if err == nil {
-		for i := range grants {
-			grants[i].Client = d.owners[grantKey{grants[i].Addr, grants[i].Port}].client
-		}
+	// The dumps run without d.mu so knocks are not held up; a reload may close the handle mid-read, so retry once.
+	cfg, grants, dropped, err := d.readFirewall()
+	if errors.Is(err, fw.ErrClosed) {
+		cfg, grants, dropped, err = d.readFirewall()
 	}
-	d.mu.Unlock()
 	if err != nil {
 		return model.Status{}, fmt.Errorf("reading firewall state: %w", err)
 	}
+	d.mu.Lock()
+	for i := range grants {
+		grants[i].Client = d.owners[grantKey{grants[i].Addr, grants[i].Port}].client
+	}
+	d.mu.Unlock()
 	sort.Slice(grants, func(i, j int) bool { return grants[i].Expires.Before(grants[j].Expires) })
 
 	st := model.Status{
-		Version:   d.version,
-		Started:   d.started,
-		Now:       time.Now(),
-		Protected: protectedPorts(cfg),
-		Grants:    grants,
+		Version:        d.version,
+		Started:        d.started,
+		Now:            time.Now(),
+		Protected:      protectedPorts(cfg),
+		ProtectedNames: protectedNames(cfg),
+		Grants:         grants,
 		Counters: model.Counters{
 			SPAReceived:    d.received.Load(),
 			SPAAccepted:    d.accepted.Load(),
@@ -485,8 +557,40 @@ func (d *daemon) Status(ctx context.Context) (model.Status, error) {
 	return st, nil
 }
 
+func (d *daemon) readFirewall() (*config.Config, []model.Grant, uint64, error) {
+	d.mu.Lock()
+	cfg, f := d.cfg, d.fw
+	d.mu.Unlock()
+	grants, err := f.Grants()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	dropped, err := f.Dropped()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return cfg, grants, dropped, nil
+}
+
+func protectedNames(cfg *config.Config) map[string]string {
+	var names map[string]string
+	for _, p := range cfg.Protected {
+		if p.Name == "" {
+			continue
+		}
+		if names == nil {
+			names = make(map[string]string)
+		}
+		names[p.Port.String()] = p.Name
+	}
+	return names
+}
+
 // Revoke implements ipc.Backend; established connections stay open.
 func (d *daemon) Revoke(ctx context.Context, addr netip.Addr, port model.PortSpec) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Zones are free-form text and never part of a grant key.
 	addr = addr.Unmap().WithZone("")
 	if !addr.IsValid() || addr.IsUnspecified() {
@@ -510,9 +614,14 @@ func (d *daemon) Revoke(ctx context.Context, addr netip.Addr, port model.PortSpe
 }
 
 // Reload implements ipc.Backend; everything is validated before applying, so a bad file changes nothing.
+// It gives up with ctx.Err() if ctx ends while another reload is running.
 func (d *daemon) Reload(ctx context.Context) error {
-	d.reloadMu.Lock()
-	defer d.reloadMu.Unlock()
+	select {
+	case d.reloading <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-d.reloading }()
 
 	cfg, err := config.Load(d.cfgPath)
 	if err != nil {
@@ -520,7 +629,7 @@ func (d *daemon) Reload(ctx context.Context) error {
 	}
 	store, err := keys.LoadDir(cfg.SPA.KeysDir)
 	if err != nil {
-		return fmt.Errorf("client keys: %w", err)
+		return err
 	}
 
 	d.mu.Lock()
@@ -534,17 +643,24 @@ func (d *daemon) Reload(ctx context.Context) error {
 	applied.SPA.ServerKeyFile = old.SPA.ServerKeyFile
 	applied.Firewall.Table = old.Firewall.Table
 	applied.Tarpit, applied.IPC, applied.Alert = old.Tarpit, old.IPC, old.Alert
+	if err := applied.Validate(); err != nil {
+		return fmt.Errorf("the new configuration conflicts with settings that only change on restart; restart kapand to apply it: %w", err)
+	}
 
-	next, err := fw.New(fw.SpecFromConfig(&applied), d.log)
+	next, err := d.newFirewall(fw.SpecFromConfig(&applied), d.log)
 	if err != nil {
-		return fmt.Errorf("firewall: %w", err)
+		return prefixed("fw", err)
+	}
+	if err := ctx.Err(); err != nil {
+		next.Close()
+		return err
 	}
 	// The handle is swapped under the lock so a grant cannot land in the table being replaced.
 	d.mu.Lock()
 	if err := next.Apply(); err != nil {
 		d.mu.Unlock()
 		next.Close()
-		return fmt.Errorf("firewall: %w", err)
+		return prefixed("fw", err)
 	}
 	prev := d.fw
 	d.fw, d.cfg = next, &applied
@@ -604,6 +720,20 @@ func (d *daemon) pruneOwnersLocked(now time.Time) {
 	}
 }
 
+// keepCarriedOwnersLocked forgets owners of grants that did not survive a re-apply. d.mu must be held.
+func (d *daemon) keepCarriedOwnersLocked() {
+	grants, err := d.fw.Grants()
+	live := make(map[grantKey]bool, len(grants))
+	for _, g := range grants {
+		live[grantKey{g.Addr, g.Port}] = true
+	}
+	for k := range d.owners {
+		if err != nil || !live[k] {
+			d.dropOwnerLocked(k)
+		}
+	}
+}
+
 func (d *daemon) dropOwnerLocked(k grantKey) {
 	o, ok := d.owners[k]
 	if !ok {
@@ -613,6 +743,19 @@ func (d *daemon) dropOwnerLocked(k grantKey) {
 	if d.perClient[o.client]--; d.perClient[o.client] <= 0 {
 		delete(d.perClient, o.client)
 	}
+}
+
+// checkFDBudget refuses a tarpit that could exhaust the open-file limit.
+func checkFDBudget(maxConns, overhead int) error {
+	var lim unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &lim); err != nil {
+		return fmt.Errorf("reading the open-file limit: %w", err)
+	}
+	if need := uint64(maxConns + overhead); need > lim.Cur {
+		return fmt.Errorf("tarpit.max_conns = %d plus %d descriptors kapand keeps for itself exceed the open-file limit of %d; lower tarpit.max_conns to at most %d or raise LimitNOFILE",
+			maxConns, overhead, lim.Cur, max(int64(lim.Cur)-int64(overhead), 0))
+	}
+	return nil
 }
 
 // guard reinstalls the firewall table if something else removes it (for example `flush ruleset`).
@@ -633,9 +776,7 @@ func (d *daemon) guard(ctx context.Context) {
 		if err == nil && !intact {
 			if err = d.fw.Apply(); err == nil {
 				restored = true
-				// Grants went with the old table.
-				d.owners = make(map[grantKey]owner)
-				d.perClient = make(map[string]int)
+				d.keepCarriedOwnersLocked()
 			}
 		}
 		d.mu.Unlock()
@@ -651,8 +792,8 @@ func (d *daemon) guard(ctx context.Context) {
 			d.log.Error("the firewall table was removed or changed by something else and has been reinstalled",
 				"exposed_for_up_to", guardInterval, "hint", "look for `flush ruleset` in nftables.conf; run `kapan doctor`")
 			d.bus.Publish(events.Event{Kind: events.Error,
-				Detail: fmt.Sprintf("firewall table was removed or changed by something else and has been reinstalled; protected ports may have been reachable for up to %s and open grants were lost. Run `kapan doctor`", guardInterval)})
+				Detail: fmt.Sprintf("firewall table was removed or changed by something else and has been reinstalled; protected ports may have been reachable for up to %s; grants still in the old table were kept, the rest were lost. Run `kapan doctor`", guardInterval)})
 		}
-		sdNotify("WATCHDOG=1")
+		d.notify("WATCHDOG=1")
 	}
 }

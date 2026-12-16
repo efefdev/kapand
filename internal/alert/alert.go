@@ -25,25 +25,22 @@ import (
 // DefaultKinds is used when config.Alert.Events is empty.
 var DefaultKinds = []events.Kind{events.SPAReplay, events.TarpitPressure, events.DaemonStarted, events.DaemonStopping, events.Error}
 
-var allKinds = []events.Kind{
-	events.DaemonStarted, events.DaemonStopping, events.GrantIssued, events.GrantRevoked,
-	events.SPARejected, events.SPAReplay, events.TarpitOpened, events.TarpitClosed,
-	events.TarpitPressure, events.ConfigReloaded, events.Error,
-}
-
 var titles = map[events.Kind]string{
-	events.SPAReplay:      "Replayed knock detected",
-	events.TarpitPressure: "Tarpit is filling up",
 	events.DaemonStarted:  "Daemon started",
 	events.DaemonStopping: "Daemon stopping",
 	events.GrantIssued:    "Port opened",
 	events.GrantRevoked:   "Grant revoked",
 	events.SPARejected:    "Knock rejected",
+	events.SPAReplay:      "Replayed knock detected",
+	events.TarpitOpened:   "Tarpit connection opened",
+	events.TarpitClosed:   "Tarpit connection closed",
+	events.TarpitPressure: "Tarpit is filling up",
+	events.ConfigReloaded: "Configuration reloaded",
 	events.Error:          "Error",
 }
 
 const (
-	subscriptionBuffer = 256
+	SubscriptionBuffer = 256
 	queueSize          = 64
 	maxCooldownEntries = 10000
 	flushTimeout       = 3 * time.Second
@@ -103,11 +100,7 @@ func New(cfg config.Alert, log *slog.Logger) *Alerter {
 		if name == "" {
 			continue
 		}
-		k := events.Kind(name)
-		if !isKnownKind(k) {
-			log.Warn("unknown alert event kind; it will never match", "kind", name)
-		}
-		custom = append(custom, k)
+		custom = append(custom, events.Kind(name))
 	}
 	if len(custom) > 0 {
 		list = custom
@@ -131,9 +124,6 @@ func New(cfg config.Alert, log *slog.Logger) *Alerter {
 		last:         make(map[cooldownKey]time.Time),
 	}
 	a.scrubber = newScrubber(a.webhookURL, a.botToken)
-	if a.botToken != "" && a.chatID == "" {
-		log.Warn("telegram bot_token is set but chat_id is empty; telegram alerts will be rejected")
-	}
 	return a
 }
 
@@ -142,9 +132,9 @@ func (a *Alerter) Enabled() bool {
 	return a.webhookURL != "" || a.botToken != ""
 }
 
-// Run subscribes to bus and sends matching events until ctx is done, flushing queued alerts for up to three seconds.
-func (a *Alerter) Run(ctx context.Context, bus *events.Bus) {
-	sub := bus.Subscribe(subscriptionBuffer)
+// Run sends matching events from sub until ctx is done, flushing queued alerts for up to three seconds, then closes sub.
+// The caller subscribes, so no event published after Run is called can be missed.
+func (a *Alerter) Run(ctx context.Context, sub *events.Subscription) {
 	defer sub.Close()
 	a.serve(ctx, sub.C)
 }
@@ -420,15 +410,6 @@ func newScrubber(webhookURL, token string) *strings.Replacer {
 		pairs = append(pairs, token, redacted, url.PathEscape(token), redacted)
 	}
 	return strings.NewReplacer(pairs...)
-}
-
-func isKnownKind(k events.Kind) bool {
-	for _, known := range allKinds {
-		if k == known {
-			return true
-		}
-	}
-	return false
 }
 
 func keyOf(e events.Event) cooldownKey {

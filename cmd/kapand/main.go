@@ -41,7 +41,7 @@ func main() {
 	defer stop()
 
 	if err := daemon.Run(ctx, daemon.Options{ConfigPath: *cfgPath, Version: version.Version, Logger: log}); err != nil {
-		log.Error("kapand exiting", "err", err)
+		daemon.LogError(log, err)
 		os.Exit(1)
 	}
 }

@@ -67,7 +67,7 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 func startServe(t *testing.T, a *Alerter) (chan events.Event, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	in := make(chan events.Event, subscriptionBuffer)
+	in := make(chan events.Event, SubscriptionBuffer)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -143,7 +143,7 @@ func TestDefaultKindFilter(t *testing.T) {
 	for _, k := range DefaultKinds {
 		isDefault[k] = true
 	}
-	for _, k := range allKinds {
+	for _, k := range events.Kinds() {
 		if got := a.kinds[k]; got != isDefault[k] {
 			t.Errorf("kind %s: accepted = %v, want %v", k, got, isDefault[k])
 		}
@@ -556,7 +556,7 @@ func TestRunReturnsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		a.Run(ctx, bus)
+		a.Run(ctx, bus.Subscribe(SubscriptionBuffer))
 		close(done)
 	}()
 
@@ -582,5 +582,18 @@ func TestShutdownFlushesQueuedAlerts(t *testing.T) {
 	stop()
 	if n := srv.count(); n != 1 {
 		t.Fatalf("delivered %d alerts during flush, want 1", n)
+	}
+}
+
+func TestEveryKindHasTitle(t *testing.T) {
+	for _, k := range events.Kinds() {
+		if titles[k] == "" {
+			t.Errorf("no title for %q", k)
+		}
+	}
+	for k := range titles {
+		if !k.Valid() {
+			t.Errorf("title for unknown kind %q", k)
+		}
 	}
 }
