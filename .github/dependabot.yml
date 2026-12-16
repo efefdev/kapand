@@ -8,6 +8,9 @@ updates:
     groups:
       go-modules:
         patterns: ["*"]
+    ignore:
+      # lipgloss v1 pins these; newer versions do not compile with it.
+      - dependency-name: "github.com/charmbracelet/x/*"
 
   - package-ecosystem: github-actions
     directory: /
