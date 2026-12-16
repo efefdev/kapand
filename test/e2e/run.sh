@@ -16,7 +16,7 @@ apt-get update -qq >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iproute2 iputils-ping nftables netcat-openbsd >/dev/null 2>&1
 
 say "building"
-go build -o /usr/local/bin/ ./cmd/kapand ./cmd/kapan ./test/e2e/listener
+go build -o /usr/local/bin/ ./cmd/kapand ./cmd/kapan ./test/e2e/listener ./test/e2e/flood
 
 S4=10.99.0.1; C4=10.99.0.2; S6=fd99::1; C6=fd99::2
 cli() { ip netns exec cli "$@"; }
@@ -169,6 +169,27 @@ ok "closed again after 3s"
 kill -0 $HELD 2>/dev/null || fail "the established connection was cut when the grant expired"
 ok "connection opened during the grant survived the expiry"
 
+say "a knock gets through a flood of forged junk"
+# 1000/s from one forged source and 1000/s spread over eight more: 2000 datagrams/s of 128-byte junk, far above the global burst.
+cli flood -dst $S4 -pps 1000 -for 12s -src 10.99.0.66 > /tmp/flood1.out 2>&1 &
+F1=$!
+cli flood -dst $S4 -pps 1000 -for 12s -src 10.99.0.70,10.99.0.71,10.99.0.72,10.99.0.73,10.99.0.74,10.99.0.75,10.99.0.76,10.99.0.77 > /tmp/flood2.out 2>&1 &
+F2=$!
+sleep 2
+nft list set inet kapand knock4 | grep -q 10.99.0.66 || fail "the flood did not reach the per-source meter"
+R0=$(kapan status -json | sed -n 's/.*"spa_received": \([0-9]*\).*/\1/p')
+T0=$(date +%s%N)
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v4 | sed 's/^/   /' || fail "knock during the flood did not open the port"
+T1=$(date +%s%N)
+can $S4 2222 || fail "port not open after a knock during the flood"
+ok "port opened $(( (T1 - T0) / 1000000 )) ms after the knock, during the flood"
+sleep 3
+R1=$(kapan status -json | sed -n 's/.*"spa_received": \([0-9]*\).*/\1/p')
+wait $F1 $F2
+sed 's/^/   /' /tmp/flood1.out /tmp/flood2.out
+ok "the daemon received $((R1 - R0)) datagrams in about 3 s of flood (9 sources, 5/s each after their burst)"
+sleep 4
+
 say "IPv6 knock"
 cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v6 | sed 's/^/   /'
 can $S6 2222 || fail "port not open after an IPv6 knock"
@@ -203,6 +224,16 @@ can $S4 2222 && fail "protected port open after the table was restored"
 grep -q 'has been reinstalled' /tmp/kapand.log || fail "restoring the table was not logged"
 ok "reinstalled within 5s, 2222 closed again, logged"
 
+say "a dormant table is noticed and replaced, and live grants keep their owner"
+cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v4 -for 60s >/dev/null || fail "knock before the dormant test"
+nft add table inet kapand '{ flags dormant; }'
+sleep 5
+nft list table inet kapand | head -3 | grep -q dormant && fail "kapand left its table dormant"
+grep -c 'has been reinstalled' /tmp/kapand.log | grep -q 2 || fail "restoring the dormant table was not logged"
+can $S4 2222 || fail "a live grant was lost when the dormant table was replaced"
+kapan status -json | grep -q '"client": "alice"' || fail "status lost the grant's owner after the restore"
+ok "replaced within 5s, the grant and its owner survived"
+
 say "revoke"
 cli env HOME=/tmp/alice XDG_CONFIG_HOME=/tmp/alice/.config kapan knock v4 -for 60s >/dev/null
 can $S4 2222 || fail "port not open after knock (-for 60s)"
@@ -232,6 +263,43 @@ ok "tarpit dripped $(wc -c < /tmp/tarpit.out) bytes in 5s, no SSH banner"
 
 say "kapan status"
 kapan status | sed 's/^/   /'
+kapan status -json | grep -q '"tcp/2222": "test"' || fail "status -json lacks the protected port's name"
+ok "status carries [[protected]] names"
+
+say "reload refuses what only a restart could apply, and names the TOML key"
+cp -p /etc/kapand/config.toml /tmp/config.bak
+cat > /etc/kapand/config.toml <<'EOF'
+[spa]
+default_grant = "3s"
+
+[[protected]]
+port = "tcp/2222"
+name = "test"
+
+[[protected]]
+port = "tcp/9090"
+name = "published"
+
+[[protected]]
+port = "tcp/2323"
+EOF
+if kapan reload > /tmp/reload.out 2>&1; then fail "reload accepted protecting the running trap port 2323"; fi
+grep -q 'tarpit.trap\[0\].port' /tmp/reload.out && grep -q restart /tmp/reload.out || { cat /tmp/reload.out; fail "reload error does not name the trap conflict and the restart"; }
+ok "protecting a running trap port is refused: $(head -n 1 /tmp/reload.out)"
+cp -p /tmp/config.bak /etc/kapand/config.toml
+printf '[firewall]\ntrusted_interfaces = ["wg*"]\n' >> /etc/kapand/config.toml
+if kapan reload > /tmp/reload.out 2>&1; then fail "reload accepted a wildcard interface"; fi
+grep -q 'firewall.trusted_interfaces\[0\]' /tmp/reload.out || { cat /tmp/reload.out; fail "reload error does not name the TOML key"; }
+ok "a wildcard interface is refused at load time with its TOML key"
+kill -HUP $KAPAND
+sleep 0.5
+grep 'reload failed' /tmp/kapand.log | grep -q 'problem="firewall.trusted_interfaces\[0\]' || fail "SIGHUP reload problem not logged on its own line"
+grep 'reload failed' /tmp/kapand.log | grep -q '\\n' && fail "reload failure logged with an escaped newline"
+ok "SIGHUP reload failure logs one line per problem"
+cp -p /tmp/config.bak /etc/kapand/config.toml
+kapan reload >/dev/null || fail "reload of the original config failed"
+can $S4 2323 || fail "trap 2323 stopped listening"
+ok "original config reloaded"
 
 say "a replayed knock is refused"
 # Same packet twice: capture one knock off the wire, then send it again.
