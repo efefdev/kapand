@@ -20,10 +20,17 @@ port = 62201
 # NFLOG group the kernel copies knock packets to.
 nflog_group = 42
 
-# Knocks per second the kernel hands to the daemon; the rest are dropped before
-# any cryptography runs. Lower values blunt floods, but a burst of legitimate
-# knocks may be dropped too. Range 1..10000.
-rate_limit = 20
+# Knocks per second the kernel hands to the daemon, from all sources together;
+# the rest are dropped before any cryptography runs. Each knock costs about
+# 0.1 ms of CPU, so 500/s is about 5% of one core. Range 1..10000, and
+# rate_limit x (2 x time_window + 7s) must stay within the replay cache
+# capacity of 262144.
+rate_limit = 500
+
+# Knocks per second from one IPv4 address or one IPv6 /64, checked in the
+# kernel before rate_limit, so a flood from a few sources cannot use up the
+# shared budget. The burst is twice the rate. Range 1..rate_limit.
+rate_limit_per_source = 5
 
 # Clock skew accepted either way between client and server. A smaller window
 # narrows the replay opportunity but needs better-synchronised clocks.

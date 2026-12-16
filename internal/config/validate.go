@@ -24,6 +24,10 @@ const (
 	defaultTarpitInterval = 10 * time.Second
 	defaultAlertCooldown  = 5 * time.Minute
 
+	// defaultRateLimit costs about 5% of one core: a knock with an unknown key takes two X25519 operations, about 0.1 ms.
+	defaultRateLimit          = 500
+	defaultRateLimitPerSource = 5
+
 	minTimeWindow = time.Second
 	maxTimeWindow = 5 * time.Minute
 
@@ -38,23 +42,40 @@ const (
 
 	// ifNameMax is IFNAMSIZ-1: the longest interface name the kernel accepts.
 	ifNameMax = 15
+
+	// tableNameMax matches the firewall layer's limit; the name also reaches a systemd-run command line.
+	tableNameMax = 64
 )
 
-var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,31}$`)
+var tableName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
 
-// knownEvents mirrors the event kinds in package events; add new kinds here too.
-var knownEvents = map[events.Kind]struct{}{
-	events.DaemonStarted:  {},
-	events.DaemonStopping: {},
-	events.GrantIssued:    {},
-	events.GrantRevoked:   {},
-	events.SPARejected:    {},
-	events.SPAReplay:      {},
-	events.TarpitOpened:   {},
-	events.TarpitClosed:   {},
-	events.TarpitPressure: {},
-	events.ConfigReloaded: {},
-	events.Error:          {},
+// ValidationError lists every problem found in a configuration, each naming its TOML key.
+type ValidationError struct {
+	Problems []error
+}
+
+func (e *ValidationError) Error() string {
+	lines := make([]string, len(e.Problems))
+	for i, p := range e.Problems {
+		lines[i] = p.Error()
+	}
+	return "invalid configuration:\n" + strings.Join(lines, "\n")
+}
+
+func (e *ValidationError) Unwrap() []error { return e.Problems }
+
+// Problems returns the individual problems when err holds a *ValidationError, and nil otherwise.
+func Problems(err error) []error {
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		return ve.Problems
+	}
+	return nil
+}
+
+// replaySlots is the replay cache entries one knock per second can occupy: each lives ReplayRetention, plus the kernel burst of two seconds' worth.
+func replaySlots(window time.Duration) uint64 {
+	return uint64((spa.ReplayRetention(window)+time.Second-1)/time.Second) + 2
 }
 
 // fmtDur renders d without time.Duration.String's trailing zero units.
@@ -85,7 +106,7 @@ func (c *Config) Validate() error {
 	if len(v.errs) == 0 {
 		return nil
 	}
-	return fmt.Errorf("config: invalid:\n%w", errors.Join(v.errs...))
+	return &ValidationError{Problems: v.errs}
 }
 
 type validator struct{ errs []error }
@@ -104,16 +125,19 @@ func (v *validator) spa(s *SPA) {
 	if s.RateLimit < 1 || s.RateLimit > maxRateLimit {
 		v.add("spa.rate_limit", "must be between 1 and %d (got %d)", maxRateLimit, s.RateLimit)
 	}
+	if s.RateLimitPerSource < 1 || (s.RateLimit >= 1 && s.RateLimitPerSource > s.RateLimit) {
+		v.add("spa.rate_limit_per_source", "must be between 1 and spa.rate_limit (got %d, rate_limit is %d)", s.RateLimitPerSource, s.RateLimit)
+	}
 	if s.TimeWindow.D() < minTimeWindow || s.TimeWindow.D() > maxTimeWindow {
 		v.add("spa.time_window", "must be between 1s and 5m (got %s)", fmtDur(s.TimeWindow))
 	}
-	// One enrolled key at rate_limit knocks a second must not be able to fill the replay cache.
+	// A key holder can knock from many source addresses, so the global rate, including its burst, bounds replay cache insertions.
 	if s.RateLimit >= 1 && s.RateLimit <= maxRateLimit &&
 		s.TimeWindow.D() >= minTimeWindow && s.TimeWindow.D() <= maxTimeWindow {
-		retain := spa.ReplayRetention(s.TimeWindow.D())
-		if uint64(s.RateLimit)*uint64(retain/time.Second) > spa.ReplayCapacity {
-			v.add("spa.rate_limit", "rate_limit x (2 x time_window + 5s) must not exceed the replay cache capacity of %d knocks, or one key could fill it and lock out every other client; with spa.time_window = %s the largest acceptable spa.rate_limit is %d (got %d)",
-				spa.ReplayCapacity, fmtDur(s.TimeWindow), spa.ReplayCapacity/uint64(retain/time.Second), s.RateLimit)
+		slots := replaySlots(s.TimeWindow.D())
+		if uint64(s.RateLimit)*slots > spa.ReplayCapacity {
+			v.add("spa.rate_limit", "rate_limit x (2 x time_window + 5s + 2s of burst) must not exceed the replay cache capacity of %d knocks, or one key could fill it and lock out every other client; with spa.time_window = %s the largest acceptable spa.rate_limit is %d (got %d)",
+				spa.ReplayCapacity, fmtDur(s.TimeWindow), spa.ReplayCapacity/slots, s.RateLimit)
 		}
 	}
 	if s.DefaultGrant.D() < time.Second {
@@ -135,8 +159,8 @@ func (v *validator) spa(s *SPA) {
 }
 
 func (v *validator) firewall(f *Firewall) {
-	if !tableName.MatchString(f.Table) {
-		v.add("firewall.table", "must match %s (got %q)", tableName, f.Table)
+	if len(f.Table) > tableNameMax || !tableName.MatchString(f.Table) {
+		v.add("firewall.table", "must be 1 to %d letters, digits, '_' or '-', starting with a letter (got %q)", tableNameMax, f.Table)
 	}
 
 	seen := make(map[string]bool, len(f.TrustedInterfaces))
@@ -145,8 +169,8 @@ func (v *validator) firewall(f *Firewall) {
 		switch {
 		case len(name) < 1 || len(name) > ifNameMax:
 			v.add(key, "interface name must be 1 to %d bytes (got %q)", ifNameMax, name)
-		case strings.ContainsRune(name, '/'):
-			v.add(key, "interface name must not contain '/' (got %q)", name)
+		case strings.ContainsAny(name, "*/:"):
+			v.add(key, "interface name must not contain wildcards, '/' or ':'; list each interface by its exact name (got %q)", name)
 		case strings.IndexFunc(name, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0:
 			v.add(key, "interface name must not contain whitespace or control characters (got %q)", name)
 		case seen[name]:
@@ -158,8 +182,25 @@ func (v *validator) firewall(f *Firewall) {
 	var out []netip.Prefix
 	seenPfx := make(map[netip.Prefix]bool, len(f.StaticAllow))
 	for i, p := range f.StaticAllow {
+		key := fmt.Sprintf("firewall.static_allow[%d]", i)
 		if !p.IsValid() {
-			v.add(fmt.Sprintf("firewall.static_allow[%d]", i), "invalid prefix")
+			v.add(key, "invalid prefix")
+			continue
+		}
+		if p.Addr().Zone() != "" {
+			v.add(key, "zones are not allowed (got %s)", p)
+			continue
+		}
+		// IPv4-mapped addresses never appear on the wire, so mapped prefixes are stored as IPv4.
+		if p.Addr().Is4In6() {
+			if p.Bits() < 96 {
+				v.add(key, "%s mixes IPv4-mapped and native IPv6 space", p)
+				continue
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		if p.Bits() == 0 {
+			v.add(key, "%s would exempt every source address and make all protected ports public", p)
 			continue
 		}
 		m := p.Masked()
@@ -280,8 +321,8 @@ func (v *validator) alert(a *Alert) {
 		v.add("alert.cooldown", "must not be negative (got %s)", fmtDur(a.Cooldown))
 	}
 	for i, e := range a.Events {
-		if _, ok := knownEvents[events.Kind(e)]; !ok {
-			v.add(fmt.Sprintf("alert.events[%d]", i), "unknown event kind %q", e)
+		if !events.Kind(e).Valid() {
+			v.add(fmt.Sprintf("alert.events[%d]", i), "unknown event kind %q (known: %s)", e, knownKinds())
 		}
 	}
 	if a.Webhook.URL != "" {
@@ -303,6 +344,15 @@ func (v *validator) alert(a *Alert) {
 			v.add("alert.telegram.chat_id", "required when alert.telegram.bot_token is set")
 		}
 	}
+}
+
+func knownKinds() string {
+	ks := events.Kinds()
+	s := make([]string, len(ks))
+	for i, k := range ks {
+		s[i] = string(k)
+	}
+	return strings.Join(s, ", ")
 }
 
 // urlErr drops the URL from a url.Error, since it may embed a secret.

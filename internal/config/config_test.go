@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,8 @@ func TestDefaultsApplied(t *testing.T) {
 	}{
 		{"spa.port", c.SPA.Port == 62201},
 		{"nflog_group", c.SPA.NFLogGroup == 42},
-		{"rate_limit", c.SPA.RateLimit == 20},
+		{"rate_limit", c.SPA.RateLimit == 500},
+		{"rate_limit_per_source", c.SPA.RateLimitPerSource == 5},
 		{"time_window", c.SPA.TimeWindow.D() == 30*time.Second},
 		{"default_grant", c.SPA.DefaultGrant.D() == 30*time.Second},
 		{"max_grant", c.SPA.MaxGrant.D() == time.Hour},
@@ -152,6 +154,8 @@ func TestValidationFailures(t *testing.T) {
 		{"nflog zero", "[spa]\nnflog_group = 0", "spa.nflog_group"},
 		{"rate zero", "[spa]\nrate_limit = 0", "spa.rate_limit"},
 		{"rate huge", "[spa]\nrate_limit = 10001", "spa.rate_limit"},
+		{"per-source zero", "[spa]\nrate_limit_per_source = 0", "spa.rate_limit_per_source"},
+		{"per-source above global", "[spa]\nrate_limit = 10\nrate_limit_per_source = 11", "spa.rate_limit_per_source"},
 		{"window small", "[spa]\ntime_window = \"500ms\"", "spa.time_window"},
 		{"window large", "[spa]\ntime_window = \"10m\"", "spa.time_window"},
 		{"default grant small", "[spa]\ndefault_grant = \"0s\"", "spa.default_grant"},
@@ -161,12 +165,20 @@ func TestValidationFailures(t *testing.T) {
 		{"keys dir relative", "[spa]\nkeys_dir = \"keys.d\"", "spa.keys_dir"},
 		{"table empty", "[firewall]\ntable = \"\"", "firewall.table"},
 		{"table digit first", "[firewall]\ntable = \"1abc\"", "firewall.table"},
-		{"table too long", "[firewall]\ntable = \"" + strings.Repeat("a", 33) + "\"", "firewall.table"},
-		{"table dash", "[firewall]\ntable = \"my-table\"", "firewall.table"},
+		{"table too long", "[firewall]\ntable = \"" + strings.Repeat("a", 65) + "\"", "firewall.table"},
+		{"table underscore first", "[firewall]\ntable = \"_kapand\"", "firewall.table"},
+		{"table dash first", "[firewall]\ntable = \"-kapand\"", "firewall.table"},
+		{"table dot", "[firewall]\ntable = \"a.b\"", "firewall.table"},
 		{"iface empty", "[firewall]\ntrusted_interfaces = [\"\"]", "firewall.trusted_interfaces[0]"},
 		{"iface long", "[firewall]\ntrusted_interfaces = [\"abcdefghijklmnop\"]", "firewall.trusted_interfaces[0]"},
 		{"iface space", "[firewall]\ntrusted_interfaces = [\"a b\"]", "firewall.trusted_interfaces[0]"},
 		{"iface slash", "[firewall]\ntrusted_interfaces = [\"a/b\"]", "firewall.trusted_interfaces[0]"},
+		{"iface wildcard", "[firewall]\ntrusted_interfaces = [\"wg*\"]", "firewall.trusted_interfaces[0]"},
+		{"iface colon", "[firewall]\ntrusted_interfaces = [\"eth0:1\"]", "firewall.trusted_interfaces[0]"},
+		{"static all v4", "[firewall]\nstatic_allow = [\"0.0.0.0/0\"]", "firewall.static_allow[0]"},
+		{"static all v6", "[firewall]\nstatic_allow = [\"10.0.0.0/8\", \"::/0\"]", "firewall.static_allow[1]"},
+		{"static all mapped", "[firewall]\nstatic_allow = [\"::ffff:0.0.0.0/96\"]", "firewall.static_allow[0]"},
+		{"static mixed mapped", "[firewall]\nstatic_allow = [\"::ffff:0.0.0.0/95\"]", "firewall.static_allow[0]"},
 		{"iface dup", "[firewall]\ntrusted_interfaces = [\"eth1\", \"eth1\"]", "firewall.trusted_interfaces[1]"},
 		{"protected dup", "[[protected]]\nport = \"22\"\n[[protected]]\nport = \"tcp/22\"", "protected[1].port"},
 		{"protected knock port", "[[protected]]\nport = \"udp/62201\"", "protected[0].port"},
@@ -246,7 +258,7 @@ func TestMultipleProblemsAllReported(t *testing.T) {
 port = 0
 rate_limit = 0
 [firewall]
-table = "bad-name"
+table = "bad.name"
 [ipc]
 socket = "rel"
 [alert]
@@ -291,6 +303,43 @@ func TestStaticAllowInvalid(t *testing.T) {
 	}
 }
 
+func TestTableNameFormsAccepted(t *testing.T) {
+	for _, name := range []string{"kapand", "my-table", "a_b-2", strings.Repeat("a", 64)} {
+		if c := mustParse(t, "[firewall]\ntable = \""+name+"\""); c.Firewall.Table != name {
+			t.Errorf("table %q became %q", name, c.Firewall.Table)
+		}
+	}
+}
+
+func TestStaticAllowMappedStoredAsIPv4(t *testing.T) {
+	c := mustParse(t, "[firewall]\nstatic_allow = [\"::ffff:10.1.0.0/112\", \"10.1.0.0/16\"]")
+	if len(c.Firewall.StaticAllow) != 1 || c.Firewall.StaticAllow[0].String() != "10.1.0.0/16" {
+		t.Fatalf("got %v", c.Firewall.StaticAllow)
+	}
+}
+
+func TestUnknownEventListsKnownKinds(t *testing.T) {
+	_, err := Parse([]byte("[alert]\nevents = [\"nope\"]"))
+	if err == nil || !strings.Contains(err.Error(), "grant_issued") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestValidationErrorOneProblemPerLine(t *testing.T) {
+	_, err := Parse([]byte("[spa]\nport = 0\n[ipc]\nsocket = \"rel\""))
+	problems := Problems(err)
+	if len(problems) != 2 {
+		t.Fatalf("problems = %v", problems)
+	}
+	want := "invalid configuration:\n" + problems[0].Error() + "\n" + problems[1].Error()
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err, want)
+	}
+	if Problems(errors.New("x")) != nil {
+		t.Fatal("Problems of a plain error should be nil")
+	}
+}
+
 func TestTrustedInterfacesAcceptLoopbackAndMaxLength(t *testing.T) {
 	mustParse(t, "[firewall]\ntrusted_interfaces = [\"lo\", \"abcdefghijklmno\"]")
 }
@@ -318,20 +367,24 @@ func TestReplayCacheBound(t *testing.T) {
 	if _, err := Parse(nil); err != nil {
 		t.Fatalf("defaults: %v", err)
 	}
-	if _, err := Parse([]byte("[spa]\ntime_window = \"5m\"\nrate_limit = 108")); err != nil {
-		t.Fatalf("108/s at 5m must be valid: %v", err)
+	// 2 x 300s + 5s of retention plus 2s of burst is 607 slots per knock/s; 262144 / 607 = 431.
+	if _, err := Parse([]byte("[spa]\ntime_window = \"5m\"\nrate_limit = 431")); err != nil {
+		t.Fatalf("431/s at 5m must be valid: %v", err)
 	}
-	_, err := Parse([]byte("[spa]\ntime_window = \"5m\"\nrate_limit = 109"))
+	_, err := Parse([]byte("[spa]\ntime_window = \"5m\"\nrate_limit = 432"))
 	if err == nil {
-		t.Fatal("109/s at 5m must be rejected")
+		t.Fatal("432/s at 5m must be rejected")
 	}
-	for _, want := range []string{"spa.rate_limit", "time_window", "largest acceptable spa.rate_limit is 108"} {
+	for _, want := range []string{"spa.rate_limit", "time_window", "largest acceptable spa.rate_limit is 431"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q lacks %q", err, want)
 		}
 	}
-	if _, err := Parse([]byte("[spa]\nrate_limit = 10000")); err == nil {
-		t.Fatal("10000/s at the default window must be rejected")
+	if _, err := Parse([]byte("[spa]\nrate_limit = 3912")); err != nil {
+		t.Fatalf("3912/s at the default window must be valid: %v", err)
+	}
+	if _, err := Parse([]byte("[spa]\nrate_limit = 3913")); err == nil {
+		t.Fatal("3913/s at the default window must be rejected")
 	}
 }
 

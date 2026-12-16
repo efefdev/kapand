@@ -23,15 +23,16 @@ type Config struct {
 
 // SPA configures Single Packet Authorization.
 type SPA struct {
-	Port          uint16   `toml:"port"`            // UDP port knocks are sent to. Default 62201.
-	NFLogGroup    uint16   `toml:"nflog_group"`     // NFLOG group the kernel copies knocks to. Default 42.
-	RateLimit     uint32   `toml:"rate_limit"`      // knocks per second the kernel passes to the daemon. Default 20.
-	TimeWindow    Duration `toml:"time_window"`     // accepted clock skew either way. Default 30s.
-	DefaultGrant  Duration `toml:"default_grant"`   // grant length when the client asks for 0. Default 30s.
-	MaxGrant      Duration `toml:"max_grant"`       // hard cap on any grant. Default 1h.
-	ServerKeyFile string   `toml:"server_key_file"` // Default /etc/kapand/server.key
-	KeysDir       string   `toml:"keys_dir"`        // one file per client. Default /etc/kapand/keys.d
-	RequireBindIP bool     `toml:"require_bind_ip"` // reject knocks that do not embed the client's address. Default false.
+	Port               uint16   `toml:"port"`                  // UDP port knocks are sent to. Default 62201.
+	NFLogGroup         uint16   `toml:"nflog_group"`           // NFLOG group the kernel copies knocks to. Default 42.
+	RateLimit          uint32   `toml:"rate_limit"`            // knocks per second the kernel passes to the daemon, all sources together. Default 500.
+	RateLimitPerSource uint32   `toml:"rate_limit_per_source"` // knocks per second from one IPv4 address or IPv6 /64. Default 5.
+	TimeWindow         Duration `toml:"time_window"`           // accepted clock skew either way. Default 30s.
+	DefaultGrant       Duration `toml:"default_grant"`         // grant length when the client asks for 0. Default 30s.
+	MaxGrant           Duration `toml:"max_grant"`             // hard cap on any grant. Default 1h.
+	ServerKeyFile      string   `toml:"server_key_file"`       // Default /etc/kapand/server.key
+	KeysDir            string   `toml:"keys_dir"`              // one file per client. Default /etc/kapand/keys.d
+	RequireBindIP      bool     `toml:"require_bind_ip"`       // reject knocks that do not embed the client's address. Default false.
 }
 
 // Firewall configures the nftables table kapand owns.

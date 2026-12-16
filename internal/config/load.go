@@ -18,14 +18,15 @@ const secretFileMode = 0o026
 func Default() Config {
 	return Config{
 		SPA: SPA{
-			Port:          62201,
-			NFLogGroup:    42,
-			RateLimit:     20,
-			TimeWindow:    Duration(defaultTimeWindow),
-			DefaultGrant:  Duration(defaultDefaultGrant),
-			MaxGrant:      Duration(defaultMaxGrant),
-			ServerKeyFile: "/etc/kapand/server.key",
-			KeysDir:       "/etc/kapand/keys.d",
+			Port:               62201,
+			NFLogGroup:         42,
+			RateLimit:          defaultRateLimit,
+			RateLimitPerSource: defaultRateLimitPerSource,
+			TimeWindow:         Duration(defaultTimeWindow),
+			DefaultGrant:       Duration(defaultDefaultGrant),
+			MaxGrant:           Duration(defaultMaxGrant),
+			ServerKeyFile:      "/etc/kapand/server.key",
+			KeysDir:            "/etc/kapand/keys.d",
 		},
 		Firewall: Firewall{Table: "kapand"},
 		Tarpit: Tarpit{
