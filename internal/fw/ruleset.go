@@ -24,10 +24,23 @@ const (
 	setStatic6   = "static6"
 	setProtected = "protected"
 	setTrusted   = "trusted"
+	setKnock4    = "knock4"
+	setKnock6    = "knock6"
 	chainPre     = "pre"
+	chainInput   = "input"
+	chainHost    = "host"
 	chainGuard   = "guard"
 	counterDrop  = "dropped"
 )
+
+// Per-source knock meters. An element outlives its token bucket's refill time (burst/rate = 2s), so expiry never hands out a fresh burst early.
+const (
+	meterSize    = 16384
+	meterTimeout = 10 * time.Second
+)
+
+// ipv6Prefix64 masks an IPv6 address to its /64, the smallest block a single host or subscriber usually controls.
+var ipv6Prefix64 = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0}
 
 // chainPriority sits after conntrack (-200) and before destination NAT (-100) so published ports are seen with their original port,
 // and before filter tables (0) so no one can drop a knock first.
@@ -138,25 +151,46 @@ func buildRuleset(c *nftables.Conn, n *normalized, carried []carriedGrant, dropp
 		return err
 	}
 
-	// The guard chain must exist before pre jumps to it.
-	guard := c.AddChain(&nftables.Chain{Name: chainGuard, Table: t})
-	accept := nftables.ChainPolicyAccept
-	pre := c.AddChain(&nftables.Chain{
-		Name:     chainPre,
-		Table:    t,
-		Type:     nftables.ChainTypeFilter,
-		Hooknum:  nftables.ChainHookPrerouting,
-		Priority: nftables.ChainPriorityRef(chainPriority),
-		Policy:   &accept,
-	})
-
-	for _, r := range preRules(n, sets) {
-		r.Table, r.Chain = t, pre
-		c.AddRule(r)
+	for _, s := range []*nftables.Set{
+		{Name: setKnock4, KeyType: nftables.TypeIPAddr},
+		{Name: setKnock6, KeyType: nftables.TypeIP6Addr},
+	} {
+		s.Dynamic, s.HasTimeout, s.Timeout, s.Size = true, true, meterTimeout, meterSize
+		if err := addSet(s, nil); err != nil {
+			return err
+		}
 	}
-	for _, r := range guardRules(sets) {
-		r.Table, r.Chain = t, guard
-		c.AddRule(r)
+
+	// Regular chains must exist before a rule jumps to them.
+	guard := c.AddChain(&nftables.Chain{Name: chainGuard, Table: t})
+	host := c.AddChain(&nftables.Chain{Name: chainHost, Table: t})
+	accept := nftables.ChainPolicyAccept
+	base := func(name string, hook *nftables.ChainHook) *nftables.Chain {
+		return c.AddChain(&nftables.Chain{
+			Name:     name,
+			Table:    t,
+			Type:     nftables.ChainTypeFilter,
+			Hooknum:  hook,
+			Priority: nftables.ChainPriorityRef(chainPriority),
+			Policy:   &accept,
+		})
+	}
+	pre := base(chainPre, nftables.ChainHookPrerouting)
+	input := base(chainInput, nftables.ChainHookInput)
+
+	for _, ch := range []struct {
+		chain *nftables.Chain
+		rules []*nftables.Rule
+	}{
+		{pre, preRules()},
+		{input, inputRules()},
+		{host, hostRules(n, sets)},
+		{guard, guardRules(sets)},
+	} {
+		for _, r := range ch.rules {
+			r.Table, r.Chain = t, ch.chain
+			c.AddRule(r)
+		}
 	}
 	return nil
 }
@@ -202,31 +236,56 @@ func loadDport(reg uint32) *expr.Payload {
 
 func be16(v uint16) []byte { return binary.BigEndian.AppendUint16(nil, v) }
 
-// preRules is the base chain; rule order matters.
-func preRules(n *normalized, sets map[string]*nftables.Set) []*nftables.Rule {
-	var rules []*nftables.Rule
-
-	// Established flows come first: cheapest test, and an expired or revoked grant must not cut a live session.
-	rules = append(rules, rule("established flows stay up",
+func established() *nftables.Rule {
+	// RELATED is left out: a conntrack helper expectation must not open a protected port. ICMP errors carry no port and pass anyway.
+	return rule("established flows stay up",
 		&expr.Ct{Register: reg1, Key: expr.CtKeySTATE},
 		&expr.Bitwise{
 			SourceRegister: reg1, DestRegister: reg1, Len: 4,
-			Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitESTABLISHED | expr.CtStateBitRELATED),
+			Mask: binaryutil.NativeEndian.PutUint32(expr.CtStateBitESTABLISHED),
 			Xor:  make([]byte, 4),
 		},
 		&expr.Cmp{Op: expr.CmpOpNeq, Register: reg1, Data: make([]byte, 4)},
 		verdict(expr.VerdictAccept),
-	))
+	)
+}
 
-	// Only traffic to this host: routed, broadcast and multicast traffic passes.
-	// The lookup has no iif/oif flag, so any local address of any interface counts.
-	rules = append(rules, rule("only traffic to this host",
-		&expr.Fib{Register: reg1, FlagDADDR: true, ResultADDRTYPE: true},
-		&expr.Cmp{Op: expr.CmpOpNeq, Register: reg1, Data: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
-		verdict(expr.VerdictAccept),
-	))
+// daddrType loads the route type of the destination from the main routing tables.
+func daddrType() *expr.Fib { return &expr.Fib{Register: reg1, FlagDADDR: true, ResultADDRTYPE: true} }
 
-	// Knocks are rate limited to NFLOG and dropped so nothing answers on the SPA port; they precede the exemptions so all sources look alike.
+var rtnUnicast = binaryutil.NativeEndian.PutUint32(unix.RTN_UNICAST)
+
+// preRules sends everything addressed to this host, including broadcast, multicast and anycast, through the host chain before NAT.
+func preRules() []*nftables.Rule {
+	return []*nftables.Rule{
+		established(),
+		rule("routed traffic passes",
+			daddrType(),
+			&expr.Cmp{Op: expr.CmpOpEq, Register: reg1, Data: rtnUnicast},
+			verdict(expr.VerdictAccept),
+		),
+		rule("traffic to this host", &expr.Verdict{Kind: expr.VerdictGoto, Chain: chainHost}),
+	}
+}
+
+// inputRules catch local deliveries that prerouting took for routed traffic, e.g. addresses in a VRF or a policy-routing table.
+func inputRules() []*nftables.Rule {
+	return []*nftables.Rule{
+		established(),
+		rule("already checked at prerouting",
+			daddrType(),
+			&expr.Cmp{Op: expr.CmpOpNeq, Register: reg1, Data: rtnUnicast},
+			verdict(expr.VerdictAccept),
+		),
+		rule("local delivery outside the main routing table", &expr.Verdict{Kind: expr.VerdictGoto, Chain: chainHost}),
+	}
+}
+
+// hostRules filter traffic for this host; rule order matters.
+func hostRules(n *normalized, sets map[string]*nftables.Set) []*nftables.Rule {
+	var rules []*nftables.Rule
+
+	// Knocks go to NFLOG and are dropped so nothing answers on the SPA port; they precede the exemptions so all sources look alike.
 	spa := func() []expr.Any {
 		return []expr.Any{
 			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: reg1},
@@ -235,11 +294,37 @@ func preRules(n *normalized, sets map[string]*nftables.Set) []*nftables.Rule {
 			&expr.Cmp{Op: expr.CmpOpEq, Register: reg1, Data: be16(n.spaPort)},
 		}
 	}
-	rules = append(rules, rule("copy knocks to the daemon", append(spa(),
-		&expr.Limit{Type: expr.LimitTypePkts, Rate: uint64(n.rateLimit), Unit: expr.LimitTimeSecond, Burst: 2 * n.rateLimit},
-		&expr.Log{Key: 1 << unix.NFTA_LOG_GROUP, Group: n.logGroup},
-	)...))
-	rules = append(rules, rule("knocks are never answered", append(spa(), verdict(expr.VerdictDrop))...))
+	// A source over its own rate is dropped. When the meter is full the dynset does not match, so new sources still face the global limit:
+	// dropping them would let a spoofed flood lock everyone out, and passing them unlimited would undo the global limit.
+	meter := func(v6 bool) []expr.Any {
+		proto, set := byte(unix.NFPROTO_IPV4), sets[setKnock4]
+		key := []expr.Any{loadSaddr(v6, reg1)}
+		if v6 {
+			proto, set = unix.NFPROTO_IPV6, sets[setKnock6]
+			key = append(key, &expr.Bitwise{SourceRegister: reg1, DestRegister: reg1, Len: 16, Mask: ipv6Prefix64, Xor: make([]byte, 16)})
+		}
+		e := append(spa(), matchNFProto(proto)...)
+		e = append(e, key...)
+		return append(e,
+			&expr.Dynset{
+				SrcRegKey: reg1,
+				SetName:   set.Name,
+				SetID:     set.ID,
+				Operation: unix.NFT_DYNSET_OP_UPDATE,
+				Exprs:     []expr.Any{&expr.Limit{Type: expr.LimitTypePkts, Rate: uint64(n.perSrc), Over: true, Unit: expr.LimitTimeSecond, Burst: 2 * n.perSrc}},
+			},
+			verdict(expr.VerdictDrop),
+		)
+	}
+	rules = append(rules,
+		rule("one source cannot use up the knock budget (IPv4)", meter(false)...),
+		rule("one source cannot use up the knock budget (IPv6 /64)", meter(true)...),
+		rule("copy knocks to the daemon", append(spa(),
+			&expr.Limit{Type: expr.LimitTypePkts, Rate: uint64(n.rateLimit), Unit: expr.LimitTimeSecond, Burst: 2 * n.rateLimit},
+			&expr.Log{Key: 1 << unix.NFTA_LOG_GROUP, Group: n.logGroup},
+		)...),
+		rule("knocks are never answered", append(spa(), verdict(expr.VerdictDrop))...),
+	)
 
 	rules = append(rules, rule("trusted interfaces",
 		&expr.Meta{Key: expr.MetaKeyIIFNAME, Register: reg1},

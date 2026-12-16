@@ -55,24 +55,6 @@ func resetFailedCommand() []string {
 	return []string{"systemctl", "reset-failed", rollbackTimer, rollbackService}
 }
 
-func armedCommand() []string {
-	return []string{"systemctl", "show", "--property=ActiveState,SubState", rollbackTimer}
-}
-
-func parseArmed(out string) bool {
-	var active, sub string
-	for line := range strings.Lines(out) {
-		k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
-		switch k {
-		case "ActiveState":
-			active = v
-		case "SubState":
-			sub = v
-		}
-	}
-	return active == "active" && sub == "waiting"
-}
-
 func run(argv []string) ([]byte, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	var out bytes.Buffer
@@ -111,13 +93,4 @@ func DisarmRollback() error {
 	// Clear a failed state so the unit name is free.
 	_, _ = run(resetFailedCommand())
 	return nil
-}
-
-// RollbackArmed reports whether the rollback timer is waiting to fire.
-func RollbackArmed() (bool, error) {
-	out, err := run(armedCommand())
-	if err != nil {
-		return false, fmt.Errorf("fw: rollback status: %w", err)
-	}
-	return parseArmed(string(out)), nil
 }

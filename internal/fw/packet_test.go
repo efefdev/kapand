@@ -114,10 +114,10 @@ func setupPeer(t *testing.T) (*peerNS, bool) {
 
 	ipCmd(t, "link", "add", "kv0", "type", "veth", "peer", "name", "kv1", "netns", name)
 	ipCmd(t, "link", "add", "kt0", "type", "veth", "peer", "name", "kt1", "netns", name)
-	ipCmd(t, "addr", "add", "10.99.0.1/24", "dev", "kv0")
+	ipCmd(t, "addr", "add", "10.99.0.1/24", "brd", "+", "dev", "kv0")
 	ipCmd(t, "addr", "add", "10.98.0.1/24", "dev", "kt0")
 	for _, a := range []string{"10.99.0.2/24", "10.99.0.3/24", "10.99.0.4/24"} {
-		ipCmd(t, "-n", name, "addr", "add", a, "dev", "kv1")
+		ipCmd(t, "-n", name, "addr", "add", a, "brd", "+", "dev", "kv1")
 	}
 	ipCmd(t, "-n", name, "addr", "add", "10.98.0.2/24", "dev", "kt1")
 
@@ -141,6 +141,7 @@ func setupPeer(t *testing.T) (*peerNS, bool) {
 	ipCmd(t, "-n", name, "link", "set", "lo", "up")
 	ipCmd(t, "-n", name, "link", "set", "kv1", "up")
 	ipCmd(t, "-n", name, "link", "set", "kt1", "up")
+	ipCmd(t, "-n", name, "route", "add", "224.0.0.0/4", "dev", "kv1")
 	return p, v6
 }
 
@@ -262,6 +263,37 @@ func (p *peerNS) sendUDP(t *testing.T, src, dst netip.Addr, port uint16, size in
 	}
 	t.Fatalf("udp %v -> %v:%d: %v", src, dst, port, err)
 	return ""
+}
+
+// countBySource counts logged datagrams by their IP source address.
+func countBySource(pkts [][]byte) map[netip.Addr]int {
+	out := map[netip.Addr]int{}
+	for _, b := range pkts {
+		switch {
+		case len(b) >= 20 && b[0]>>4 == 4:
+			out[netip.AddrFrom4([4]byte(b[12:16]))]++
+		case len(b) >= 40 && b[0]>>4 == 6:
+			out[netip.AddrFrom16([16]byte(b[8:24]))]++
+		}
+	}
+	return out
+}
+
+// floodUDP sends n small datagrams from src without waiting for replies.
+func (p *peerNS) floodUDP(t *testing.T, src, dst netip.Addr, port uint16, n int) {
+	t.Helper()
+	var c *net.UDPConn
+	if err := p.do(func() error {
+		var err error
+		c, err = net.DialUDP("udp", &net.UDPAddr{IP: src.AsSlice()}, net.UDPAddrFromAddrPort(netip.AddrPortFrom(dst, port)))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for range n {
+		_, _ = c.Write([]byte("kapand flood"))
+	}
 }
 
 func checksum(b []byte) uint16 {
@@ -429,6 +461,7 @@ func TestPacketPath(t *testing.T) {
 		SPAPort:           portKnock,
 		NFLogGroup:        42,
 		RateLimit:         20,
+		RateLimitPerSrc:   5,
 		Protected:         []model.PortSpec{protTCP, protUDP},
 		TrustedInterfaces: []string{"kt0"},
 		StaticAllow:       []netip.Prefix{netip.PrefixFrom(staticV4, 32), netip.PrefixFrom(staticV6, 128)},
@@ -480,22 +513,28 @@ func TestPacketPath(t *testing.T) {
 		} else {
 			t.Log("ok  knock copied to NFLOG with source address and payload")
 		}
-		var flood *net.UDPConn
-		if err := p.do(func() error {
-			c, err := net.DialUDP("udp", &net.UDPAddr{IP: peerV4.AsSlice()}, net.UDPAddrFromAddrPort(netip.AddrPortFrom(hostV4, portKnock)))
-			flood = c
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		for range 200 {
-			_, _ = flood.Write([]byte("kapand flood"))
-		}
-		flood.Close()
-		if n := len(nflog.collect(t)); n < 20 || n > 60 {
-			t.Errorf("NFLOG got %d of 200 flooded knocks, want about the burst of 40", n)
+		p.floodUDP(t, peerV4, hostV4, portKnock, 200)
+		expect(t, "knock from another source right after the flood", p.sendUDP(t, otherV4, hostV4, portKnock, 64), silent)
+		bySrc := countBySource(nflog.collect(t))
+		if n := bySrc[peerV4]; n < 8 || n > 16 {
+			t.Errorf("NFLOG got %d of 200 knocks flooded from one source, want about its burst of 10", n)
 		} else {
-			t.Logf("ok  rate limit: %d of 200 flooded knocks reached NFLOG", n)
+			t.Logf("ok  per-source limit: %d of 200 knocks from one source reached NFLOG", n)
+		}
+		if bySrc[otherV4] != 1 {
+			t.Errorf("NFLOG got %d knocks from a second source during a flood from the first, want 1", bySrc[otherV4])
+		} else {
+			t.Log("ok  a flood from one source does not crowd out another")
+		}
+		for i := range 8 {
+			src := netip.AddrFrom4([4]byte{10, 99, 0, byte(10 + i)})
+			ipCmd(t, "-n", p.name, "addr", "add", src.String()+"/24", "dev", "kv1")
+			p.floodUDP(t, src, hostV4, portKnock, 30)
+		}
+		if n := len(nflog.collect(t)); n < 20 || n > 60 {
+			t.Errorf("NFLOG got %d of 240 knocks from 8 sources, want about the global burst of 40", n)
+		} else {
+			t.Logf("ok  global limit: %d of 240 knocks from 8 sources reached NFLOG", n)
 		}
 		expect(t, "protected udp before grant", p.sendUDP(t, peerV4, hostV4, portProtUDP, 16), silent)
 		expect(t, "unprotected udp", p.sendUDP(t, peerV4, hostV4, portOpenUDP, 16), open)
@@ -557,7 +596,19 @@ func TestPacketPath(t *testing.T) {
 			c.Close()
 		}
 		expect(t, "control: closed udp port answers with port unreachable", p.sendUDP(t, peerV6, hostV6, portClosed, 16), refused)
+		nflog := listenNFLOG(t, spec.NFLogGroup)
 		expect(t, "knock to SPA port", p.sendUDP(t, peerV6, hostV6, portKnock, 64), silent)
+		p.floodUDP(t, peerV6, hostV6, portKnock, 100)
+		expect(t, "knock from another address in the same /64", p.sendUDP(t, staticV6, hostV6, portKnock, 64), silent)
+		bySrc := countBySource(nflog.collect(t))
+		if n := bySrc[peerV6]; n < 8 || n > 17 {
+			t.Errorf("NFLOG got %d of 101 knocks from one IPv6 source, want about its burst of 10", n)
+		}
+		if bySrc[staticV6] != 0 {
+			t.Errorf("a knock from the same /64 reached NFLOG while the prefix was over its rate")
+		} else {
+			t.Log("ok  IPv6 sources share one limit per /64")
+		}
 		expect(t, "protected udp before grant", p.sendUDP(t, peerV6, hostV6, portProtUDP, 16), silent)
 		expect(t, "fragmented datagram to unprotected udp", p.sendUDP(t, peerV6, hostV6, portOpenUDP, 3000), open)
 
@@ -569,7 +620,7 @@ func TestPacketPath(t *testing.T) {
 		if c != nil {
 			c.Close()
 		}
-		if err := f.Revoke(peerV6, protTCP); err != nil {
+		if _, err := f.RevokeGrant(peerV6, protTCP); err != nil {
 			t.Fatal(err)
 		}
 		o, _ = p.dialTCP(t, peerV6, hostV6, portProtTCP)

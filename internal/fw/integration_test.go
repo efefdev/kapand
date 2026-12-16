@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
 
 	"github.com/efefdev/kapand/internal/model"
@@ -47,6 +48,7 @@ func testSpec() Spec {
 		SPAPort:           62201,
 		NFLogGroup:        42,
 		RateLimit:         20,
+		RateLimitPerSrc:   5,
 		Protected:         []model.PortSpec{tcp22, udp51820},
 		TrustedInterfaces: []string{"tailscale0"},
 		StaticAllow:       pfx("10.0.0.0/8", "192.0.2.0/24", "2001:db8::/32"),
@@ -118,8 +120,18 @@ func TestApplyStructure(t *testing.T) {
 		t.Errorf("chain pre: hook %d prio %d policy %d", *ch.Hooknum, *ch.Priority, *ch.Policy)
 	}
 	rules, err := c.GetRules(inetTable(testTable), ch)
-	if err != nil || len(rules) != 8 {
+	if err != nil || len(rules) != 3 {
 		t.Fatalf("chain pre: %d rules, err %v", len(rules), err)
+	}
+	ch, err = c.ListChain(inetTable(testTable), chainInput)
+	if err != nil || *ch.Hooknum != *nftables.ChainHookInput || *ch.Priority != -150 {
+		t.Fatalf("chain input: %+v, %v", ch, err)
+	}
+	for _, name := range []string{setKnock4, setKnock6} {
+		s, err := c.GetSetByName(inetTable(testTable), name)
+		if err != nil || !s.Dynamic || !s.HasTimeout || s.Timeout != meterTimeout || s.Size != meterSize {
+			t.Fatalf("set %s: %+v err %v", name, s, err)
+		}
 	}
 	s, err := c.GetSetByName(inetTable(testTable), setAllow4)
 	if err != nil || !s.HasTimeout || s.KeyType.Bytes != allow4KeyLen {
@@ -138,6 +150,12 @@ func TestApplyStructure(t *testing.T) {
 	if diffs := mustInspect(t, c, on); len(diffs) == 0 {
 		t.Error("inspectTable did not notice a changed SPA port")
 	}
+	other = testSpec()
+	other.RateLimitPerSrc = 6
+	on, _ = other.normalize()
+	if diffs := mustInspect(t, c, on); len(diffs) == 0 {
+		t.Error("inspectTable did not notice a changed per-source rate")
+	}
 
 	d, err := f.Dropped()
 	if err != nil || d != 0 {
@@ -147,7 +165,7 @@ func TestApplyStructure(t *testing.T) {
 
 func TestApplyEmptySets(t *testing.T) {
 	requireNFT(t)
-	spec := Spec{Table: testTable, SPAPort: 62201, RateLimit: 1}
+	spec := Spec{Table: testTable, SPAPort: 62201, RateLimit: 1, RateLimitPerSrc: 1}
 	f := newTestFirewall(t, spec)
 	if err := f.Apply(); err != nil {
 		t.Fatal(err)
@@ -250,11 +268,11 @@ func TestGrantRoundTrip(t *testing.T) {
 				t.Errorf("%d grants after refreshes, want 1: %v", n, gs)
 			}
 
-			if err := f.Revoke(tc.addr, tc.port); err != nil {
-				t.Fatal(err)
+			if existed, err := f.RevokeGrant(tc.addr, tc.port); err != nil || !existed {
+				t.Fatalf("revoke = %t, %v", existed, err)
 			}
-			if err := f.Revoke(tc.addr, tc.port); err != nil {
-				t.Errorf("revoking an absent grant: %v", err)
+			if existed, err := f.RevokeGrant(tc.addr, tc.port); err != nil || existed {
+				t.Errorf("revoking an absent grant = %t, %v", existed, err)
 			}
 			gs, _ = f.Grants()
 			if len(gs) != 0 {
@@ -368,26 +386,31 @@ func TestGrantsSurviveReapply(t *testing.T) {
 	}
 }
 
-func TestRemove(t *testing.T) {
+func testTableExists(name string) (bool, error) {
+	c, err := newConn()
+	if err != nil {
+		return false, err
+	}
+	return tableExists(c, name)
+}
+
+func TestRemoveTable(t *testing.T) {
 	requireNFT(t)
 	f := newTestFirewall(t, testSpec())
-	if ok, err := TableExists(testTable); err != nil || ok {
-		t.Fatalf("TableExists before Apply = %t, %v", ok, err)
-	}
-	if err := f.Remove(); err != nil {
-		t.Fatalf("Remove of absent table: %v", err)
+	if ok, err := testTableExists(testTable); err != nil || ok {
+		t.Fatalf("table exists before Apply = %t, %v", ok, err)
 	}
 	if err := f.Apply(); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := TableExists(testTable); err != nil || !ok {
-		t.Fatalf("TableExists after Apply = %t, %v", ok, err)
+	if ok, err := testTableExists(testTable); err != nil || !ok {
+		t.Fatalf("table exists after Apply = %t, %v", ok, err)
 	}
-	if err := f.Remove(); err != nil {
+	if err := RemoveTable(testTable); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := TableExists(testTable); ok {
-		t.Fatal("table still exists after Remove")
+	if ok, _ := testTableExists(testTable); ok {
+		t.Fatal("table still exists after RemoveTable")
 	}
 	if err := RemoveTable(testTable); err != nil {
 		t.Fatalf("RemoveTable of absent table: %v", err)
@@ -405,11 +428,11 @@ func TestRemove(t *testing.T) {
 	if err := f.Apply(); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Remove(); err != nil {
+	if err := RemoveTable(testTable); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := TableExists("someoneelse"); !ok {
-		t.Error("Remove deleted a foreign table")
+	if ok, _ := testTableExists("someoneelse"); !ok {
+		t.Error("RemoveTable deleted a foreign table")
 	}
 
 	if err := f.Close(); err != nil {
@@ -597,6 +620,9 @@ func TestIntact(t *testing.T) {
 		{"all rules flushed", func(c *nftables.Conn) { c.FlushTable(tb) }},
 		{"protected set flushed", func(c *nftables.Conn) { c.FlushSet(&nftables.Set{Name: setProtected, Table: tb}) }},
 		{"table deleted (nft flush ruleset)", func(c *nftables.Conn) { c.DelTable(tb) }},
+		{"table made dormant", func(*nftables.Conn) { nftCmd(t, "add table inet "+testTable+" { flags dormant; }") }},
+		{"chain input flushed", func(c *nftables.Conn) { c.FlushChain(&nftables.Chain{Name: chainInput, Table: tb}) }},
+		{"rule replaced, same comment", func(c *nftables.Conn) { replaceGuardDrop(t, c, tb) }},
 	}
 	for _, a := range alter {
 		t.Run(a.name, func(t *testing.T) {
@@ -626,6 +652,28 @@ func TestIntact(t *testing.T) {
 	} else if _, lerr := exec.LookPath("nft"); lerr == nil {
 		t.Errorf("nft flush ruleset: %v\n%s", err, out)
 	}
+}
+
+func nftCmd(t *testing.T, script string) {
+	t.Helper()
+	if out, err := exec.Command("nft", script).CombinedOutput(); err != nil {
+		t.Fatalf("nft %s: %v\n%s", script, err, out)
+	}
+}
+
+// replaceGuardDrop swaps the guard's final drop for an accept that keeps the drop rule's comment.
+func replaceGuardDrop(t *testing.T, c *nftables.Conn, tb *nftables.Table) {
+	t.Helper()
+	ch := &nftables.Chain{Name: chainGuard, Table: tb}
+	rules, err := c.GetRules(tb, ch)
+	if err != nil || len(rules) == 0 {
+		t.Fatalf("guard rules: %d, %v", len(rules), err)
+	}
+	last := rules[len(rules)-1]
+	if err := c.DelRule(last); err != nil {
+		t.Fatal(err)
+	}
+	c.AddRule(&nftables.Rule{Table: tb, Chain: ch, Exprs: []expr.Any{verdict(expr.VerdictAccept)}, UserData: last.UserData})
 }
 
 func TestRevokeGrant(t *testing.T) {

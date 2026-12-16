@@ -227,12 +227,6 @@ func (f *Firewall) Grant(addr netip.Addr, port model.PortSpec, ttl time.Duration
 	return nil
 }
 
-// Revoke closes port for addr. It is not an error if there is no such grant.
-func (f *Firewall) Revoke(addr netip.Addr, port model.PortSpec) error {
-	_, err := f.RevokeGrant(addr, port)
-	return err
-}
-
 // RevokeGrant closes port for addr and reports whether a live grant existed.
 func (f *Firewall) RevokeGrant(addr netip.Addr, port model.PortSpec) (existed bool, err error) {
 	if !addr.IsValid() {
@@ -336,7 +330,7 @@ func (f *Firewall) Grants() ([]model.Grant, error) {
 }
 
 // Dropped returns the number of packets the guard chain dropped on
-// protected ports. The count survives Apply but not Remove.
+// protected ports. The count survives Apply but not RemoveTable.
 func (f *Firewall) Dropped() (uint64, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -358,20 +352,6 @@ func (f *Firewall) Dropped() (uint64, error) {
 	return co.Packets, nil
 }
 
-// Remove deletes the table. It is not an error if it does not exist.
-func (f *Firewall) Remove() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.closed {
-		return ErrClosed
-	}
-	if err := RemoveTable(f.spec.table); err != nil {
-		return err
-	}
-	f.log.Info("nftables table removed")
-	return nil
-}
-
 // Close releases the Firewall. It leaves the table in place: the kernel
 // keeps enforcing it, and grants keep expiring on their own.
 func (f *Firewall) Close() error {
@@ -379,18 +359,6 @@ func (f *Firewall) Close() error {
 	defer f.mu.Unlock()
 	f.closed = true
 	return nil
-}
-
-// TableExists reports whether the inet table name exists.
-func TableExists(name string) (bool, error) {
-	if err := validTableName(name); err != nil {
-		return false, fmt.Errorf("fw: %w", err)
-	}
-	c, err := newConn()
-	if err != nil {
-		return false, err
-	}
-	return tableExists(c, name)
 }
 
 // RemoveTable deletes the inet table name; it is not an error if it does not exist. It needs no Spec.
@@ -411,6 +379,3 @@ func RemoveTable(name string) error {
 	}
 	return nil
 }
-
-// Table returns the table name the Firewall manages.
-func (f *Firewall) Table() string { return f.spec.table }

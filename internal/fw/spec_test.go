@@ -18,7 +18,7 @@ var (
 )
 
 func validSpec() Spec {
-	return Spec{Table: "kapand", SPAPort: 62201, NFLogGroup: 42, RateLimit: 20, Protected: []model.PortSpec{tcp22}}
+	return Spec{Table: "kapand", SPAPort: 62201, NFLogGroup: 42, RateLimit: 20, RateLimitPerSrc: 5, Protected: []model.PortSpec{tcp22}}
 }
 
 func TestSpecValidation(t *testing.T) {
@@ -37,6 +37,9 @@ func TestSpecValidation(t *testing.T) {
 		{"zero SPA port", func(s *Spec) { s.SPAPort = 0 }, "SPA port"},
 		{"zero rate", func(s *Spec) { s.RateLimit = 0 }, "rate limit"},
 		{"huge rate", func(s *Spec) { s.RateLimit = maxRateLimit + 1 }, "rate limit"},
+		{"zero per-source rate", func(s *Spec) { s.RateLimitPerSrc = 0 }, "per-source"},
+		{"per-source above global", func(s *Spec) { s.RateLimitPerSrc = 21 }, "per-source"},
+		{"per-source equal to global", func(s *Spec) { s.RateLimitPerSrc = 20 }, ""},
 		{"bad proto", func(s *Spec) { s.Protected = []model.PortSpec{{Proto: 1, Port: 22}} }, "tcp or udp"},
 		{"port zero", func(s *Spec) { s.Protected = []model.PortSpec{{Proto: model.TCP}} }, "must not be 0"},
 		{"udp SPA port protected", func(s *Spec) { s.Protected = []model.PortSpec{{Proto: model.UDP, Port: 62201}} }, "SPA port"},
@@ -54,7 +57,7 @@ func TestSpecValidation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := validSpec()
 			tt.modify(&s)
-			err := s.Validate()
+			_, err := s.normalize()
 			if tt.errSub == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -109,12 +112,12 @@ func TestNormalize(t *testing.T) {
 
 func TestSpecFromConfig(t *testing.T) {
 	c := &config.Config{
-		SPA:       config.SPA{Port: 1234, NFLogGroup: 7, RateLimit: 5},
+		SPA:       config.SPA{Port: 1234, NFLogGroup: 7, RateLimit: 5, RateLimitPerSource: 3},
 		Firewall:  config.Firewall{TrustedInterfaces: []string{"tailscale0"}, StaticAllow: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}},
 		Protected: []config.Protect{{Port: tcp22, Name: "ssh"}, {Port: udp51820}},
 	}
 	s := SpecFromConfig(c)
-	if s.Table != DefaultTable || s.SPAPort != 1234 || s.NFLogGroup != 7 || s.RateLimit != 5 {
+	if s.Table != DefaultTable || s.SPAPort != 1234 || s.NFLogGroup != 7 || s.RateLimit != 5 || s.RateLimitPerSrc != 3 {
 		t.Errorf("scalar fields wrong: %+v", s)
 	}
 	if !slices.Equal(s.Protected, []model.PortSpec{tcp22, udp51820}) {
@@ -141,7 +144,7 @@ func TestNewRejectsInvalidSpec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Table() != "kapand" {
-		t.Errorf("Table() = %q", f.Table())
+	if f.spec.table != "kapand" {
+		t.Errorf("table = %q", f.spec.table)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
@@ -133,11 +134,144 @@ func Diagnose(spec Spec) []Finding {
 		add(Info, "IP forwarding is on",
 			"kapand only filters traffic addressed to this host's own addresses. Traffic routed through it (to VMs, containers with their own addresses, other hosts) passes unfiltered.")
 	}
+	if vrfs := vrfDevices(); len(vrfs) > 0 {
+		add(Info, "VRF devices exist",
+			"%s. Addresses in a VRF are not local in the main routing table, so kapand checks traffic to them at the input hook instead of before NAT: protected ports stay closed, but a port published with DNAT inside a VRF is matched after translation, and trusted_interfaces may need to list the VRF device as well as its members.",
+			strings.Join(vrfs, ", "))
+	}
+	out = append(out, natToProtected(c, n, tables)...)
 	if readSysctl(procBridgeNF) == "1" && slices.ContainsFunc(ifaces, isBridgeName) {
 		add(Info, "br_netfilter is active",
 			"Bridged frames pass through kapand's chain but are only filtered when addressed to this host itself, so traffic between guests on a bridge is unaffected.")
 	}
 	return out
+}
+
+func vrfDevices() []string {
+	out, err := exec.Command("ip", "-o", "link", "show", "type", "vrf").Output()
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for line := range strings.Lines(string(out)) {
+		if f := strings.Fields(line); len(f) >= 2 {
+			names = append(names, strings.TrimSuffix(strings.SplitN(f[1], "@", 2)[0], ":"))
+		}
+	}
+	return names
+}
+
+// natToProtected finds redirects and local DNATs in other tables that lead to a protected port from an unprotected one.
+// kapand matches the port before translation, so such a rule makes the protected service reachable without a knock.
+func natToProtected(c *nftables.Conn, n *normalized, tables []*nftables.Table) []Finding {
+	if len(n.protected) == 0 {
+		return nil
+	}
+	local := map[string]bool{}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok {
+				if ip4 := ipn.IP.To4(); ip4 != nil {
+					local[string(ip4)] = true
+				} else {
+					local[string(ipn.IP)] = true
+				}
+			}
+		}
+	}
+	var out []Finding
+	for _, tb := range tables {
+		if tb.Name == n.table && tb.Family == nftables.TableFamilyINet {
+			continue
+		}
+		chains, err := c.ListChainsOfTableFamily(tb.Family)
+		if err != nil {
+			continue
+		}
+		for _, ch := range chains {
+			if ch.Table == nil || ch.Table.Name != tb.Name || ch.Type != nftables.ChainTypeNAT {
+				continue
+			}
+			rules, err := c.GetRules(tb, ch)
+			if err != nil {
+				continue
+			}
+			for _, r := range rules {
+				from, to, ok := natPorts(r.Exprs, local)
+				if !ok {
+					continue
+				}
+				if n.isProtected(to) && !n.isProtected(from) {
+					out = append(out, Finding{Severity: Warn, Title: "A NAT rule leads to a protected port",
+						Detail: fmt.Sprintf("%s %s chain %s sends %s to %s on this host. kapand matches the port before translation, so %s reaches the protected service without a knock. Protect %s as well, or remove the rule.",
+							familyName(tb.Family), tb.Name, ch.Name, from, to, from, from)})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// natPorts reads `<proto> dport X redirect to :Y` or `dnat to <local address>:Y` from a rule body.
+func natPorts(exprs []expr.Any, local map[string]bool) (from, to model.PortSpec, ok bool) {
+	imm := map[uint32][]byte{}
+	var proto byte
+	var dport []byte
+	lastLoad := ""
+	for _, e := range exprs {
+		switch v := e.(type) {
+		case *expr.Meta:
+			if v.Key == expr.MetaKeyL4PROTO {
+				lastLoad = "proto"
+			} else {
+				lastLoad = ""
+			}
+		case *expr.Payload:
+			lastLoad = ""
+			if v.Base == expr.PayloadBaseTransportHeader && v.Offset == offThDport && v.Len == 2 {
+				lastLoad = "dport"
+			}
+		case *expr.Cmp:
+			if v.Op == expr.CmpOpEq && lastLoad == "proto" && len(v.Data) == 1 {
+				proto = v.Data[0]
+			}
+			if v.Op == expr.CmpOpEq && lastLoad == "dport" && len(v.Data) == 2 {
+				dport = v.Data
+			}
+			lastLoad = ""
+		case *expr.Immediate:
+			imm[v.Register] = v.Data
+		case *expr.Redir:
+			if p := imm[v.RegisterProtoMin]; len(p) == 2 {
+				return natSpec(proto, dport, p)
+			}
+		case *expr.NAT:
+			if v.Type == expr.NATTypeDestNAT && local[string(imm[v.RegAddrMin])] {
+				if p := imm[v.RegProtoMin]; len(p) == 2 {
+					return natSpec(proto, dport, p)
+				}
+			}
+		}
+	}
+	return from, to, false
+}
+
+func natSpec(proto byte, dport, target []byte) (from, to model.PortSpec, ok bool) {
+	var pr model.Proto
+	switch proto {
+	case unix.IPPROTO_TCP:
+		pr = model.TCP
+	case unix.IPPROTO_UDP:
+		pr = model.UDP
+	default:
+		return from, to, false
+	}
+	if len(dport) != 2 {
+		return from, to, false
+	}
+	from = model.PortSpec{Proto: pr, Port: uint16(dport[0])<<8 | uint16(dport[1])}
+	to = model.PortSpec{Proto: pr, Port: uint16(target[0])<<8 | uint16(target[1])}
+	return from, to, from != to
 }
 
 func pluralVerb(n int) string {
@@ -275,44 +409,57 @@ func otherFirewalls(c *nftables.Conn, n *normalized, tables []*nftables.Table, d
 	return out
 }
 
-// Grants are runtime state and are not compared.
+// Grants and meter contents are runtime state and are not compared.
 func inspectTable(c *nftables.Conn, n *normalized) ([]string, error) {
 	var diffs []string
 	t := inetTable(n.table)
+
+	if tb, err := c.ListTableOfFamily(n.table, nftables.TableFamilyINet); err != nil {
+		return nil, fmt.Errorf("list table: %w", err)
+	} else if tb.Flags != 0 {
+		// A dormant table enforces nothing.
+		diffs = append(diffs, fmt.Sprintf("table has flags %#x (dormant?)", tb.Flags))
+	}
 
 	chains, err := c.ListChainsOfTableFamily(nftables.TableFamilyINet)
 	if err != nil {
 		return nil, fmt.Errorf("list chains: %w", err)
 	}
-	var pre, guard *nftables.Chain
+	byChain := map[string]*nftables.Chain{}
 	for _, ch := range chains {
 		if ch.Table == nil || ch.Table.Name != n.table {
 			continue
 		}
 		switch ch.Name {
-		case chainPre:
-			pre = ch
-		case chainGuard:
-			guard = ch
+		case chainPre, chainInput, chainHost, chainGuard:
+			byChain[ch.Name] = ch
 		default:
 			diffs = append(diffs, fmt.Sprintf("unexpected chain %s", ch.Name))
 		}
 	}
-	switch {
-	case pre == nil:
-		diffs = append(diffs, "chain pre is missing")
-	case pre.Hooknum == nil || *pre.Hooknum != *nftables.ChainHookPrerouting || pre.Priority == nil || *pre.Priority != chainPriority:
-		diffs = append(diffs, "chain pre is not on prerouting at priority -150")
-	case pre.Type != nftables.ChainTypeFilter || pre.Policy == nil || *pre.Policy != nftables.ChainPolicyAccept:
-		diffs = append(diffs, "chain pre is not a filter chain with policy accept")
+	if len(byChain) == 0 && len(diffs) == 0 {
+		return []string{"all chains are missing"}, nil
 	}
-	if pre == nil && guard == nil && len(diffs) == 0 {
-		return []string{"chains pre and guard are missing"}, nil
+	for _, b := range []struct {
+		name string
+		hook *nftables.ChainHook
+	}{{chainPre, nftables.ChainHookPrerouting}, {chainInput, nftables.ChainHookInput}} {
+		ch := byChain[b.name]
+		switch {
+		case ch == nil:
+			diffs = append(diffs, fmt.Sprintf("chain %s is missing", b.name))
+		case ch.Hooknum == nil || *ch.Hooknum != *b.hook || ch.Priority == nil || *ch.Priority != chainPriority:
+			diffs = append(diffs, fmt.Sprintf("chain %s is not on its hook at priority %d", b.name, chainPriority))
+		case ch.Type != nftables.ChainTypeFilter || ch.Policy == nil || *ch.Policy != nftables.ChainPolicyAccept:
+			diffs = append(diffs, fmt.Sprintf("chain %s is not a filter chain with policy accept", b.name))
+		}
 	}
-	if guard == nil {
-		diffs = append(diffs, "chain guard is missing")
-	} else if guard.Hooknum != nil {
-		diffs = append(diffs, "chain guard should not be a base chain")
+	for _, name := range []string{chainHost, chainGuard} {
+		if ch := byChain[name]; ch == nil {
+			diffs = append(diffs, fmt.Sprintf("chain %s is missing", name))
+		} else if ch.Hooknum != nil {
+			diffs = append(diffs, fmt.Sprintf("chain %s should not be a base chain", name))
+		}
 	}
 
 	sets, err := c.GetSets(t)
@@ -324,12 +471,14 @@ func inspectTable(c *nftables.Conn, n *normalized) ([]string, error) {
 		byName[s.Name] = s
 	}
 	type want struct {
-		name     string
-		keyLen   uint32
-		size     uint32
-		timeout  bool
-		interval bool
-		elems    []nftables.SetElement
+		name       string
+		keyLen     uint32
+		size       uint32
+		timeout    bool
+		defTimeout time.Duration
+		dynamic    bool
+		interval   bool
+		elems      []nftables.SetElement
 	}
 	var prot, trusted []nftables.SetElement
 	for _, p := range n.protected {
@@ -345,6 +494,8 @@ func inspectTable(c *nftables.Conn, n *normalized) ([]string, error) {
 		{name: setStatic6, keyLen: 16, interval: true, elems: nonNil(intervalSetElements(n.static6))},
 		{name: setProtected, keyLen: portKeyLen, elems: nonNil(prot)},
 		{name: setTrusted, keyLen: ifNameSize, elems: nonNil(trusted)},
+		{name: setKnock4, keyLen: 4, size: meterSize, timeout: true, defTimeout: meterTimeout, dynamic: true},
+		{name: setKnock6, keyLen: 16, size: meterSize, timeout: true, defTimeout: meterTimeout, dynamic: true},
 	}
 	for _, w := range wants {
 		s, ok := byName[w.name]
@@ -353,7 +504,8 @@ func inspectTable(c *nftables.Conn, n *normalized) ([]string, error) {
 			continue
 		}
 		delete(byName, w.name)
-		if s.KeyType.Bytes != w.keyLen || s.Size != w.size || s.HasTimeout != w.timeout || s.Interval != w.interval {
+		if s.KeyType.Bytes != w.keyLen || s.Size != w.size || s.HasTimeout != w.timeout || s.Timeout != w.defTimeout ||
+			s.Dynamic != w.dynamic || s.Interval != w.interval {
 			diffs = append(diffs, fmt.Sprintf("set %s has the wrong type or flags", w.name))
 			continue
 		}
@@ -376,36 +528,97 @@ func inspectTable(c *nftables.Conn, n *normalized) ([]string, error) {
 	for _, w := range wants {
 		ref[w.name] = &nftables.Set{Name: w.name}
 	}
-	var ruleErr error
-	check := func(ch *nftables.Chain, expected []*nftables.Rule) {
-		if ch == nil || ruleErr != nil {
-			return
+	expected := map[string][]*nftables.Rule{
+		chainPre:   preRules(),
+		chainInput: inputRules(),
+		chainHost:  hostRules(n, ref),
+		chainGuard: guardRules(ref),
+	}
+	for _, name := range []string{chainPre, chainInput, chainHost, chainGuard} {
+		ch := byChain[name]
+		if ch == nil {
+			continue
 		}
 		got, err := c.GetRules(t, ch)
 		if err != nil {
-			ruleErr = fmt.Errorf("read chain %s: %w", ch.Name, err)
-			return
+			return nil, fmt.Errorf("read chain %s: %w", name, err)
 		}
-		if len(got) != len(expected) {
-			diffs = append(diffs, fmt.Sprintf("chain %s has %d rules, expected %d", ch.Name, len(got), len(expected)))
-			return
-		}
-		for i := range got {
-			if !bytes.Equal(ruleComment(got[i]), ruleComment(expected[i])) {
-				diffs = append(diffs, fmt.Sprintf("chain %s rule %d differs (%q, expected %q)", ch.Name, i+1, ruleComment(got[i]), ruleComment(expected[i])))
-				return
-			}
-		}
-		if ch.Name == chainPre {
-			diffs = append(diffs, checkKnockRules(got, n)...)
-		}
-	}
-	check(pre, preRules(n, ref))
-	check(guard, guardRules(ref))
-	if ruleErr != nil {
-		return nil, ruleErr
+		diffs = append(diffs, compareRules(name, got, expected[name])...)
 	}
 	return diffs, nil
+}
+
+func compareRules(chain string, got, want []*nftables.Rule) []string {
+	if len(got) != len(want) {
+		return []string{fmt.Sprintf("chain %s has %d rules, expected %d", chain, len(got), len(want))}
+	}
+	for i := range got {
+		gc, wc := ruleComment(got[i]), ruleComment(want[i])
+		if !bytes.Equal(gc, wc) {
+			return []string{fmt.Sprintf("chain %s rule %d differs (%q, expected %q)", chain, i+1, gc, wc)}
+		}
+		g, gerr := encodeExprs(got[i].Exprs)
+		w, werr := encodeExprs(want[i].Exprs)
+		if gerr != nil || werr != nil || !bytes.Equal(g, w) {
+			return []string{fmt.Sprintf("chain %s rule %d (%q) has different expressions", chain, i+1, gc)}
+		}
+	}
+	return nil
+}
+
+// encodeExprs serialises a rule body for comparison in the form the kernel reports it: without batch-local set IDs,
+// and with 32-bit registers that start a 128-bit register written as the latter.
+func encodeExprs(exprs []expr.Any) ([]byte, error) {
+	var out []byte
+	for _, e := range exprs {
+		switch v := e.(type) {
+		case *expr.Lookup:
+			c := *v
+			c.SetID, c.SourceRegister, c.DestRegister = 0, kernelReg(c.SourceRegister), kernelReg(c.DestRegister)
+			e = &c
+		case *expr.Dynset:
+			c := *v
+			c.SetID, c.SrcRegKey, c.SrcRegData = 0, kernelReg(c.SrcRegKey), kernelReg(c.SrcRegData)
+			e = &c
+		case *expr.Meta:
+			c := *v
+			c.Register = kernelReg(c.Register)
+			e = &c
+		case *expr.Payload:
+			c := *v
+			c.DestRegister, c.SourceRegister = kernelReg(c.DestRegister), kernelReg(c.SourceRegister)
+			e = &c
+		case *expr.Cmp:
+			c := *v
+			c.Register = kernelReg(c.Register)
+			e = &c
+		case *expr.Bitwise:
+			c := *v
+			c.SourceRegister, c.DestRegister = kernelReg(c.SourceRegister), kernelReg(c.DestRegister)
+			e = &c
+		case *expr.Ct:
+			c := *v
+			c.Register = kernelReg(c.Register)
+			e = &c
+		case *expr.Fib:
+			c := *v
+			c.Register = kernelReg(c.Register)
+			e = &c
+		}
+		b, err := expr.Marshal(byte(nftables.TableFamilyINet), e)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b...)
+	}
+	return out, nil
+}
+
+func kernelReg(r uint32) uint32 {
+	if r >= unix.NFT_REG32_00 && (r-unix.NFT_REG32_00)%4 == 0 {
+		return (r-unix.NFT_REG32_00)/4 + unix.NFT_REG_1
+	}
+	return r
 }
 
 func nonNil(e []nftables.SetElement) []nftables.SetElement {
@@ -438,33 +651,6 @@ func sameElements(got, want []nftables.SetElement) bool {
 	slices.Sort(g)
 	slices.Sort(w)
 	return slices.Equal(g, w)
-}
-
-func checkKnockRules(rules []*nftables.Rule, n *normalized) []string {
-	var diffs []string
-	for _, r := range rules[2:4] {
-		var port []byte
-		for _, e := range r.Exprs {
-			switch e := e.(type) {
-			case *expr.Cmp:
-				if len(e.Data) == 2 {
-					port = e.Data
-				}
-			case *expr.Limit:
-				if e.Rate != uint64(n.rateLimit) || e.Unit != expr.LimitTimeSecond || e.Burst != 2*n.rateLimit {
-					diffs = append(diffs, fmt.Sprintf("knock rate limit is %d/%ds burst %d, expected %d/s burst %d", e.Rate, e.Unit, e.Burst, n.rateLimit, 2*n.rateLimit))
-				}
-			case *expr.Log:
-				if e.Group != n.logGroup {
-					diffs = append(diffs, fmt.Sprintf("knocks are logged to NFLOG group %d, expected %d", e.Group, n.logGroup))
-				}
-			}
-		}
-		if !bytes.Equal(port, be16(n.spaPort)) {
-			diffs = append(diffs, fmt.Sprintf("knock rule matches port %x, expected %d", port, n.spaPort))
-		}
-	}
-	return diffs
 }
 
 func flushesRuleset(script string) bool {

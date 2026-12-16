@@ -31,7 +31,8 @@ type Spec struct {
 	Table             string
 	SPAPort           uint16 // UDP port knocks arrive on
 	NFLogGroup        uint16 // NFLOG group knocks are copied to
-	RateLimit         uint32 // knocks per second copied to NFLOG
+	RateLimit         uint32 // knocks per second copied to NFLOG, from all sources together
+	RateLimitPerSrc   uint32 // knocks per second from one IPv4 address or IPv6 /64
 	Protected         []model.PortSpec
 	TrustedInterfaces []string // never filtered; "lo" is always added
 	StaticAllow       []netip.Prefix
@@ -45,6 +46,7 @@ func SpecFromConfig(c *config.Config) Spec {
 		SPAPort:           c.SPA.Port,
 		NFLogGroup:        c.SPA.NFLogGroup,
 		RateLimit:         c.SPA.RateLimit,
+		RateLimitPerSrc:   c.SPA.RateLimitPerSource,
 		TrustedInterfaces: slices.Clone(c.Firewall.TrustedInterfaces),
 		StaticAllow:       slices.Clone(c.Firewall.StaticAllow),
 	}
@@ -63,6 +65,7 @@ type normalized struct {
 	spaPort   uint16
 	logGroup  uint16
 	rateLimit uint32
+	perSrc    uint32
 	protected []model.PortSpec
 	trusted   []string
 	static4   []netip.Prefix
@@ -145,11 +148,15 @@ func (s Spec) normalize() (*normalized, error) {
 	if s.RateLimit == 0 || s.RateLimit > maxRateLimit {
 		return nil, fmt.Errorf("rate limit %d out of range (1-%d)", s.RateLimit, maxRateLimit)
 	}
+	if s.RateLimitPerSrc == 0 || s.RateLimitPerSrc > s.RateLimit {
+		return nil, fmt.Errorf("per-source rate limit %d out of range (1-%d)", s.RateLimitPerSrc, s.RateLimit)
+	}
 	n := &normalized{
 		table:     s.Table,
 		spaPort:   s.SPAPort,
 		logGroup:  s.NFLogGroup,
 		rateLimit: s.RateLimit,
+		perSrc:    s.RateLimitPerSrc,
 	}
 
 	for _, p := range s.Protected {
@@ -200,10 +207,4 @@ func (s Spec) normalize() (*normalized, error) {
 	n.static4 = slices.Compact(n.static4)
 	n.static6 = slices.Compact(n.static6)
 	return n, nil
-}
-
-// Validate reports whether the spec can be turned into a ruleset.
-func (s Spec) Validate() error {
-	_, err := s.normalize()
-	return err
 }
