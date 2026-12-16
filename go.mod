@@ -1,6 +1,6 @@
 module github.com/efefdev/kapand
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/BurntSushi/toml v1.6.0
@@ -27,6 +27,6 @@ require (
 	github.com/muesli/termenv v0.16.0 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 )
