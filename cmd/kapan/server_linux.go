@@ -98,13 +98,25 @@ func requireRootOwned(path string) error {
 	return nil
 }
 
+// requireRootOwnedPath applies requireRootOwned to path and every directory above it, since replacing any of them redirects the path.
+func requireRootOwnedPath(path string) error {
+	p := filepath.Clean(path)
+	for {
+		if err := requireRootOwned(p); err != nil {
+			return err
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return nil
+		}
+		p = parent
+	}
+}
+
 // loadConfig loads the config; as root it refuses a file others could have written, since root acts on the paths it names.
 func loadConfig(path string) (*config.Config, error) {
 	if os.Geteuid() == 0 {
-		if err := requireRootOwned(filepath.Dir(path)); err != nil {
-			return nil, err
-		}
-		if err := requireRootOwned(path); err != nil {
+		if err := requireRootOwnedPath(path); err != nil {
 			return nil, err
 		}
 	}
@@ -191,7 +203,7 @@ func cmdInit(args []string) error {
 	if err := secureDir(cfg.SPA.KeysDir, gid); err != nil {
 		return err
 	}
-	if err := requireRootOwned(filepath.Dir(cfg.SPA.ServerKeyFile)); err != nil {
+	if err := requireRootOwnedPath(filepath.Dir(cfg.SPA.ServerKeyFile)); err != nil {
 		return err
 	}
 	key, err := keys.LoadPrivateKey(cfg.SPA.ServerKeyFile)
@@ -252,7 +264,7 @@ func cmdClient(ctx context.Context, args []string) error {
 	}
 	dir := cfg.SPA.KeysDir
 	if os.Geteuid() == 0 {
-		if err := requireRootOwned(dir); err != nil {
+		if err := requireRootOwnedPath(dir); err != nil {
 			return err
 		}
 	}
@@ -378,7 +390,7 @@ func reloadIfRunning(ctx context.Context, cfg *config.Config) error {
 	}
 	defer c.Close()
 	if err := c.Reload(ctx); err != nil {
-		return fmt.Errorf("saved, but kapand could not reload: %w", err)
+		return fmt.Errorf("saved, but kapand could not reload: %w", fromDaemon(err))
 	}
 	say(os.Stdout, "kapand reloaded.")
 	return nil
@@ -520,10 +532,8 @@ func rollbackExecutable() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot locate the kapan binary for the rollback timer: %w", err)
 	}
-	for _, p := range []string{exe, filepath.Dir(exe)} {
-		if err := requireRootOwned(p); err != nil {
-			return "", fmt.Errorf("the rollback timer would run this binary as root later, so it must be installed where only root can write: %w\n(install kapan to /usr/local/bin, or use -no-rollback if you have console access)", err)
-		}
+	if err := requireRootOwnedPath(exe); err != nil {
+		return "", fmt.Errorf("the rollback timer would run this binary as root later, so it must be installed where only root can write: %w\n(install kapan to /usr/local/bin, or use -no-rollback if you have console access)", err)
 	}
 	return exe, nil
 }
@@ -600,11 +610,17 @@ func cmdRollback(args []string) error {
 }
 
 func teardown(table string) error {
-	fw.DisarmRollback()
 	// Stop first so the daemon cannot re-create the table; a missing unit is fine.
 	stopErr := systemctl("disable", "--now", serviceName)
+	if stopErr != nil && systemctl("is-active", "--quiet", serviceName) == nil {
+		return fmt.Errorf("could not stop kapand, so its table was left in place (a running daemon reinstalls it): %w", stopErr)
+	}
 	if err := fw.RemoveTable(table); err != nil {
 		return fmt.Errorf("could not delete nftables table %q: %w", table, err)
+	}
+	// The timer stays armed until the host is back as it was.
+	if err := fw.DisarmRollback(); err != nil {
+		say(os.Stderr, "warning: could not cancel the rollback timer: %v", err)
 	}
 	say(os.Stdout, "kapand is stopped and disabled, and its firewall table %q is deleted. Ports are as they were before kapand.", table)
 	if stopErr != nil {

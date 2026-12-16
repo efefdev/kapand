@@ -43,8 +43,13 @@ Server (members of the kapand group):
 Run "kapan <command> -h" for a command's flags.
 `
 
-// errUsage marks a malformed command line rather than a failure.
+// errUsage classifies an error as a malformed command line rather than a failure.
 var errUsage = errors.New("usage")
+
+type usageError string
+
+func (e usageError) Error() string        { return string(e) }
+func (e usageError) Is(target error) bool { return target == errUsage }
 
 func main() {
 	if len(os.Args) < 2 {
@@ -108,9 +113,18 @@ func newFlags(name, synopsis string) *flag.FlagSet {
 // parseArgs parses flags anywhere among the arguments (flag stops at the first positional) and returns the positionals.
 func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	var pos []string
+	out := fs.Output()
 	for {
-		if err := fs.Parse(args); err != nil {
-			return nil, err
+		// The flag package prints its own error; main prints it once instead.
+		fs.SetOutput(io.Discard)
+		err := fs.Parse(args)
+		fs.SetOutput(out)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				fs.Usage()
+				return nil, err
+			}
+			return nil, usageErr("%v", err)
 		}
 		if fs.NArg() == 0 {
 			return pos, nil
@@ -121,7 +135,7 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 }
 
 func usageErr(format string, a ...any) error {
-	return fmt.Errorf("%w: %s", errUsage, fmt.Sprintf(format, a...))
+	return usageError(fmt.Sprintf(format, a...))
 }
 
 func say(w io.Writer, format string, a ...any) { fmt.Fprintf(w, format+"\n", a...) }
