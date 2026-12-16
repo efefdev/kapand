@@ -16,14 +16,16 @@ request is valid, the server opens the requested port in its firewall for the
 packet's source address for a limited time.
 
 The server **never replies**, whether the knock is accepted or rejected. The SPA
-port behaves like a closed UDP port to anyone without a registered key.
+port silently drops every datagram: it looks filtered, not closed (no ICMP
+port-unreachable is sent).
 
 ## 2. Keys
 
 All keys are X25519 (RFC 7748) keys of 32 bytes.
 
 - The **server** has one static key pair. Its public key is distributed to
-  clients out of band.
+  clients out of band. Every server MUST have its own static key (see §9,
+  limit 10).
 - Each **client** has its own static key pair. Its public key is registered on
   the server, one file per client in the keys directory (see §8). Client private
   keys never leave the client.
@@ -60,7 +62,12 @@ states produced by `Split()` are discarded; no further messages exist.
 
 Each knock MUST use a freshly generated ephemeral key pair from a
 cryptographically secure random source. Reusing an ephemeral key makes the
-second knock a replay (§6.2) and is rejected.
+second knock a replay (§6.2) and is rejected. Worse, both DH results and the
+handshake hash up to the payload depend only on the keys, so reusing an
+ephemeral key with a different payload reuses the ChaCha20-Poly1305 key and
+nonce: an observer learns the XOR of the two payloads and can forge payloads
+under that key once the first knock's replay entry has expired. A broken
+client random number generator is therefore fatal for that client's knocks.
 
 ### 3.1 Message construction
 
@@ -81,9 +88,15 @@ HKDF is the Noise HKDF over HMAC-BLAKE2s. The ChaChaPoly nonce is 4 zero bytes
 followed by the 64-bit counter in little-endian order (IETF ChaCha20-Poly1305,
 RFC 8439).
 
-The test `TestInteropIndependentNoise` in `internal/spa` implements exactly
-these steps with `golang.org/x/crypto` primitives and checks that the result is
-byte-identical to the packet produced via `github.com/flynn/noise`.
+The test `TestInteropIndependentNoise` in `internal/spa` implements these
+steps from scratch on top of the `golang.org/x/crypto` primitives (the same
+primitives `github.com/flynn/noise` uses, so it is not independent at that
+level) and checks that the packet kapand builds through `flynn/noise` is
+byte-identical for one fixed input, the vector in Appendix A.
+`TestReferenceNoiseXVectors` checks that from-scratch implementation against
+two of `flynn/noise`'s published `Noise_X_25519_ChaChaPoly_BLAKE2s` vectors
+(`vectors.txt`: empty prologue with payload `test_msg_0`, and prologue
+`notsecret` with an empty payload); both match.
 
 ## 4. Packet layout
 
@@ -134,11 +147,15 @@ sent, and later steps do not run.
 | 3 | The decrypted client static key is looked up in the client registry (exact 32-byte match). | `ErrUnknownClient` |
 | 4 | The payload is validated per §5. | `ErrMalformed` |
 | 5 | Freshness: `|now − timestamp| ≤ time_window` (default 30 s, configurable). | `ErrStale` |
-| 6 | Replay: the 32-byte ephemeral key (bytes 0–31) must not be in the replay cache; it is then inserted (§6.2). | `ErrReplay` |
-| 7 | The requested protocol/port is one of the server's protected ports. | `ErrNotProtected` |
-| 8 | The requested protocol/port is in this client's `allow` list. | `ErrNotPermitted` |
-| 9 | Bind address: if present it MUST equal the datagram's source address (v4-mapped sources are compared as IPv4). If absent and the server sets `require_bind_ip`, reject. | `ErrBindMismatch` / `ErrBindRequired` |
+| 6 | The requested protocol/port is one of the server's protected ports. | `ErrNotProtected` |
+| 7 | The requested protocol/port is in this client's `allow` list. | `ErrNotPermitted` |
+| 8 | Bind address: if present it MUST equal the datagram's source address (v4-mapped sources are compared as IPv4). If absent and the server sets `require_bind_ip`, reject. | `ErrBindMismatch` / `ErrBindRequired` |
+| 9 | Replay: the timestamp must be newer than every knock the cache has forgotten and than the server's start, and the 32-byte ephemeral key (bytes 0–31) must not be in the replay cache; it is then inserted (§6.2). | `ErrStale` / `ErrReplay` / `ErrReplayCacheFull` |
 | 10 | Grant length is computed (§6.1) and the port is opened for the source address. | — |
+
+Steps 6–8 need no state and run before step 9, so only a knock that will be
+granted uses up its replay entry: a copy refused for its port or bind address
+does not burn the original.
 
 From step 4 onwards the server knows which registered client sent the packet
 and reports the client's name with any rejection, so operators can be alerted,
@@ -146,8 +163,11 @@ for example, to an authentic packet being replayed.
 
 Step 2 only needs the server's own key. Anyone can therefore produce a packet
 that passes step 2 using a key pair of their own; such packets stop at step 3.
-Steps 1 and 2 cost the server two X25519 operations per datagram; the kernel
-rate-limits datagrams delivered to the daemon (`rate_limit`, default 20/s).
+Steps 1 and 2 cost the server up to two X25519 operations per datagram (about
+0.1 ms on one core). The kernel limits the datagrams delivered to the daemon:
+at most `rate_limit_per_source` per second (default 5, burst 10) from one IPv4
+address or IPv6 /64, and at most `rate_limit` per second (default 500, burst
+1000) from all sources together.
 
 ### 6.1 Grant length
 
@@ -168,32 +188,43 @@ the handshake hash at step 4 of §3.1, so changing any bit of it (including the
 high bit that X25519 itself ignores) makes decryption fail; an attacker cannot
 create a second valid encoding of a captured packet.
 
-- An identifier is inserted only after steps 1–5 have passed, i.e. only for
-  authentic, fresh packets from registered clients. Outsiders cannot add
-  entries.
-- Each entry is kept for `2 × time_window + 5 s` from insertion. A packet with
-  timestamp `T` is accepted only while `now ∈ [T − W, T + W]`, so it is first
-  accepted no earlier than `T − W` and becomes stale after `T + W`; `2W` covers
-  that interval and the 5 s absorbs the one-second timestamp granularity.
-- If the time window is changed at runtime, retention only ever grows, and
-  expiry is computed from each entry's insertion time, so entries recorded
-  under the old window remain long enough for the new one.
-- The cache holds at most 65536 unexpired entries. When it is full, new packets
-  are rejected (fail closed) instead of evicting entries that may still be
-  replayable. The kernel passes at most `rate_limit` knocks per second, and
-  each accepted knock occupies a slot for `2 × time_window + 5 s`, so one
-  registered key can fill the cache only if
-  `rate_limit × (2 × time_window + 5 s) > 65536`. With the defaults (20/s,
-  30 s) that is 1300 entries, 2 % of the capacity. The configuration validator
-  enforces the bound: it rejects any `rate_limit` / `time_window` combination
-  that violates it and names the largest acceptable `rate_limit`.
-- The cache is in memory. A daemon restart forgets it, so a knock captured in
-  the last `time_window` before a restart can be replayed once after the
-  restart while its timestamp is still fresh. Keep `time_window` small.
+- An identifier is inserted only after steps 1–8 have passed, i.e. only for
+  authentic, fresh packets from registered clients that will be granted.
+  Outsiders cannot add entries.
+- An entry is kept until the packet's own timestamp `T` is outside the time
+  window by the server's wall clock: it is removed once `now > T + W + 5 s`
+  under the window `W` in force at that moment. A packet is accepted only
+  while `|now − T| ≤ W`, so while its entry exists a copy is a replay, and
+  after removal the copy is stale.
+- Removing an entry raises a floor to its timestamp; any later packet whose
+  timestamp is at or below the floor is rejected as stale. So neither a
+  backward step of the server clock nor a narrower-then-wider `time_window`
+  can make a forgotten packet acceptable again. The cost: after the clock
+  steps back by more than `W + 5 s`, knocks whose timestamps are older than
+  the newest forgotten knock are refused until the clock catches up.
+- The floor starts at the daemon's start time (whole seconds), so a knock
+  captured before a restart cannot be replayed after it. The cost: a knock
+  stamped in the second the daemon started, or before, must be sent again.
+- The cache holds at most 262144 entries (about 34 MiB when full, 135 bytes
+  per entry). When it is full, new packets are rejected (fail closed) instead
+  of evicting entries that may still be replayable. While the clock runs
+  forward an entry lives at most `2 × time_window + 5 s` after insertion,
+  since an accepted timestamp is at least `now − W`. Insertions are bounded
+  by the kernel's global limit, not the per-source one, because a key holder
+  can knock from many source addresses (and the per-client cap of 256 live
+  grants does not stop refreshes of the same grant). The bound is therefore
+  `rate_limit × (2 × time_window + 5 s) + 2 × rate_limit` (the burst) entries.
+  With the defaults (500/s, 30 s) that is 33,500 entries, 13 % of the
+  capacity. The configuration validator rejects any `rate_limit` /
+  `time_window` combination over the capacity and names the largest
+  acceptable `rate_limit` (431/s at the maximum window of 5 minutes).
+  A backward clock step lengthens entry lifetimes by the size of the step;
+  if that fills the cache, knocks are refused until entries expire.
 
-Replay protection relies on the server clock. If the server clock can be set
-backwards by more than the time window, previously seen packets can become
-fresh again after their cache entries expired.
+Replay protection relies on the server clock only through the floor above: a
+clock moved backwards cannot resurrect a forgotten packet, but a clock moved
+forwards makes knocks from clients with correct clocks stale until it is
+fixed.
 
 ## 7. Client behaviour
 
@@ -232,12 +263,14 @@ must not be writable by group or others.
 
 What the protocol provides:
 
-- **Authentication.** Only holders of a registered client private key can make
-  a packet that passes step 3. The `ss` DH authenticates the client's static
-  key to the server; the `es` DH means only the holder of the server's private
-  key can decrypt.
-- **Confidentiality of the request.** A passive observer learns neither which
-  client sent a knock (the static key is encrypted) nor which port it asks for.
+- **Authentication.** Only holders of a registered client private key, or of
+  the server's private key (limit 2), can make a packet that passes step 3.
+  The `ss` DH authenticates the client's static key to the server; the `es`
+  DH means only the holder of the server's private key can decrypt.
+- **Confidentiality of the request.** As long as the server's private key
+  stays secret, a passive observer learns neither which client sent a knock
+  (the static key is encrypted) nor which port it asks for. The port is
+  usually evident anyway from the connection that follows the knock.
 - **Integrity.** Every byte of the packet is authenticated; any modification
   is rejected.
 - **No oracle.** The server sends nothing in response to any packet, valid or
@@ -259,7 +292,9 @@ Limits that users should understand:
    server key accordingly (owned by the `kapand` service user, mode 0400 or 0600: the daemon must read
    it and nobody else can). The surrounding files are root-owned:
    `/etc/kapand` is `root:kapand` 0750, the config and the `keys.d` files are
-   `root:kapand` 0640. Client private
+   `root:kapand` 0640; the daemon refuses `keys.d` files or a directory that
+   are symbolic links, writable by group or others, or owned by anyone but
+   root or the daemon's own user. Client private
    keys never touch the server, so a server compromise does not let the
    attacker impersonate clients to other servers that use different server
    keys.
@@ -268,11 +303,12 @@ Limits that users should understand:
    the keys directory. SPA only hides the port; the protected service must
    still authenticate its users.
 4. **Not indistinguishable from random.** The first 32 bytes are a raw
-   Curve25519 public key, not Elligator-encoded. A determined observer can test
-   whether those bytes are a valid curve point (about half of random strings
-   are) and, together with the fixed 128-byte UDP length, fingerprint kapand
-   knocks with good confidence over several packets. The protocol hides *what*
-   is requested, not *that* a knock was sent.
+   Curve25519 public key, not Elligator-encoded, and its top bit is always
+   zero. A determined observer can test whether those bytes are a valid curve
+   point (about half of random strings are) and, together with the fixed
+   128-byte UDP length, fingerprint kapand knocks with good confidence over
+   several packets. The protocol hides *what* is requested, not *that* a
+   knock was sent.
 5. **Grants are per source address.** The port is opened for the source
    address of the datagram. If the client is behind NAT, every host sharing
    that public address can reach the port for the grant's lifetime.
@@ -281,13 +317,79 @@ Limits that users should understand:
    obtains the grant for their address — the replay cache only stops the
    *second* copy, and the first copy to arrive wins. Embedding a bind address
    (and setting `require_bind_ip` on the server) defeats this, at the cost of
-   the client having to know its public address. An on-path attacker can always
-   simply drop knocks (denial of service).
-7. **Clock dependence.** Freshness and replay protection depend on the server
-   clock (§6.2). An attacker who can move the server clock can make old knocks
-   fresh again.
-8. **Replay window across restarts.** See §6.2: the replay cache is not
-   persisted.
-9. **Denial of service.** Each datagram that reaches the daemon costs two
-   X25519 operations. The kernel rate limit bounds this work, but it also means
-   a flood of junk can crowd out legitimate knocks while it lasts.
+   the client having to know its public address. With a bind address, an
+   observer who can inject but not drop packets can do no more than this: a
+   copy sent from its own address fails step 8 without using up the replay
+   entry, so the original still opens the port; a copy forged with the
+   client's own source address only opens the same port for the same address
+   earlier; and forged datagrams from the client's address (or /64) can use up
+   that address's per-source knock budget in the kernel (limit 9). An on-path
+   attacker who can drop packets can always simply drop knocks (denial of
+   service).
+7. **Clock dependence.** Freshness depends on the server clock. Moving it
+   backwards cannot make a forgotten knock acceptable again (§6.2); moving it
+   forwards, or far backwards, makes knocks from correctly synchronised
+   clients fail until it is corrected.
+8. **Replay across restarts.** The replay cache is not persisted. Knocks
+   stamped at or before the second the daemon started are refused (§6.2), so a
+   knock captured before a restart cannot be replayed after it.
+9. **Denial of service.** Each datagram that reaches the daemon costs up to two
+   X25519 operations (about 0.1 ms). The kernel passes at most
+   `rate_limit_per_source` knocks per second (default 5, burst 10) from one
+   IPv4 address or IPv6 /64, and at most `rate_limit` (default 500, burst
+   1000) from all sources together, so a flood from one or a few sources
+   cannot crowd out other clients. When the per-source table is full (16384
+   sources seen in the last 10 seconds), new sources are still held to the
+   global limit rather than dropped or passed unlimited. What remains: a flood
+   with forged source addresses, each sending fewer than 5 packets a second,
+   can fill the global budget. At the defaults that takes more than 500
+   datagrams per second from at least 100 distinct addresses, about
+   0.6 Mbit/s of 156-byte IPv4 datagrams; a legitimate knock then gets through
+   with a probability of roughly 500 divided by the flood rate (10 % at
+   5,000/s, about 6 Mbit/s), so clients must retry. Someone who knows a
+   client's address can also forge datagrams from it to use up that address's
+   per-source budget.
+10. **One key per server.** Each server MUST have its own static key. Servers
+    sharing a key accept each other's knocks, and because replay caches are
+    per server, a passive observer of a knock to one can replay it to the
+    others within the time window.
+11. **No post-quantum protection.** Recorded knocks can be decrypted by anyone
+    who can later solve X25519. An optional pre-shared key (Noise `Xpsk1`)
+    would be a possible future mitigation; it is not implemented.
+12. **The server key lives in the internet-facing process.** The daemon that
+    parses knocks holds the server's private key, so remote code execution in
+    the pre-authentication path would expose it. That path is the IP and UDP
+    headers the kernel already validated plus 128 bytes of knock.
+13. **No key rotation.** The server accepts knocks for exactly one static key;
+    there is no period in which an old and a new key both work. If the server
+    key may be compromised: generate a new key (`kapan init` with the old
+    `server.key` moved away), distribute the new server public key to every
+    client and update their profiles with it, and restart
+    kapand. Until clients are updated, their knocks fail; keep a
+    `static_allow` or trusted-interface path in place for the switch.
+
+## Appendix A. Test vector
+
+All values hex. The packet is checked byte for byte by
+`TestInteropIndependentNoise` in `internal/spa`.
+
+| Item | Value |
+|------|-------|
+| Client static private key | `11` repeated 32 times |
+| Client static public key | `7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13` |
+| Server static private key | `22` repeated 32 times |
+| Server static public key | `0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20` |
+| Client ephemeral private key | `33` repeated 32 times |
+| Request | tcp/22, 300 s, timestamp 1800000000, bind address `2001:db8::42` |
+| Payload (32 bytes) | `010106000016012c000000006b49d20020010db8000000000000000000000042` |
+
+Expected 128-byte packet:
+
+```
+7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14
+fbbd420f8cf9be04ebb4774c10626e613de36e3bca873328d343233bd7d70e38
+267d19a51285f5de1d9113f3e58fda63640c7dc99817df52febe2b489c43f261
+43ff8e12d35e458fedc803ab502acc4cfd1d64d09a45e5029f883bf16b1d1279
+```
+
+The first 32 bytes are the ephemeral public key.
