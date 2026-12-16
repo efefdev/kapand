@@ -31,11 +31,7 @@ func RenderStatus(st model.Status, width int, color bool) string {
 	}
 	add(sty.accent.Bold(color).Render(head))
 	kv("uptime", humanSecs(secsFloor(now.Sub(st.Started))))
-	ports := make([]string, len(st.Protected))
-	for i, p := range st.Protected {
-		ports[i] = p.String()
-	}
-	kv("protected", orDash(strings.Join(ports, ", ")))
+	kv("protected", orDash(protectedList(st)))
 	add("")
 
 	c := st.Counters

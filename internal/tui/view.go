@@ -141,6 +141,9 @@ func (d dashboard) header() string {
 			left += " " + s.dim.Render(v)
 		}
 		left += s.dim.Render("  up ") + d.uptime()
+		if ports := protectedList(d.st); ports != "" {
+			left += s.dim.Render("  protects ") + ports
+		}
 	}
 	right := d.indicator()
 	if width(right) > d.width {
@@ -178,6 +181,9 @@ func (d dashboard) summary() []string {
 	lines := []string{s.accent.Bold(true).Render("kapand") + " " + s.dim.Render(versionLabel(st.Version)) + s.dim.Render(" up ") + d.uptime()}
 	lines = append(lines, d.indicator())
 	if d.have {
+		if ports := protectedList(st); ports != "" {
+			lines = append(lines, s.dim.Render("protects ")+ports)
+		}
 		lines = append(lines,
 			fmt.Sprintf("grants %d  tarpit %d/%d", len(st.Grants), len(st.Tarpit), st.TarpitMax),
 			fmt.Sprintf("knocks %d/%d/%d  drop %d", st.Counters.SPAAccepted, st.Counters.SPARejected, st.Counters.SPAReplayed, st.Counters.DroppedPackets),

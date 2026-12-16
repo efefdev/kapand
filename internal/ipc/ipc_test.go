@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -75,7 +74,7 @@ type harness struct {
 	done   chan error
 }
 
-func discardLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+func discardLog() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 func shortDir(t *testing.T) string {
 	t.Helper()
@@ -222,13 +221,13 @@ func TestHelloAndVersion(t *testing.T) {
 
 func TestBackendError(t *testing.T) {
 	h := newHarness(t, nil)
-	h.be.err = errors.New("no such grant")
+	h.be.err = errors.New("there is no grant for 1.2.3.4 on tcp/1")
 	c := h.client(t)
 	ctx := context.Background()
-	if _, err := c.Status(ctx); err == nil || err.Error() != "no such grant" {
+	if _, err := c.Status(ctx); err == nil || err.Error() != h.be.err.Error() {
 		t.Fatalf("status err = %v", err)
 	}
-	if err := c.Revoke(ctx, netip.MustParseAddr("1.2.3.4"), model.PortSpec{Proto: model.TCP, Port: 1}); err == nil || err.Error() != "no such grant" {
+	if err := c.Revoke(ctx, netip.MustParseAddr("1.2.3.4"), model.PortSpec{Proto: model.TCP, Port: 1}); err == nil || err.Error() != h.be.err.Error() {
 		t.Fatalf("revoke err = %v", err)
 	}
 	if err := c.Reload(ctx); err == nil {

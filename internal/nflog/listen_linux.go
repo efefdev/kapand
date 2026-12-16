@@ -21,7 +21,7 @@ const (
 	maxHeaders = 60 + udpHeader
 	// A large receive buffer absorbs knock floods instead of failing with ENOBUFS.
 	readBuffer = 4 << 20
-	// Overrun log lines are throttled; every overrun still reaches OnError.
+	// Overrun log lines are throttled.
 	overrunLogInterval = 10 * time.Second
 )
 
@@ -86,9 +86,6 @@ func Listen(ctx context.Context, opts Options, handle func(Packet)) error {
 			return 1
 		}
 		if errors.Is(err, syscall.ENOBUFS) {
-			if opts.OnError != nil {
-				opts.OnError(err)
-			}
 			mu.Lock()
 			suppressed++
 			if now := time.Now(); now.Sub(lastLogged) >= overrunLogInterval {

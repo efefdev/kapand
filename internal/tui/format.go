@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/efefdev/kapand/internal/model"
 )
 
 // clean makes a daemon-supplied string safe to print: client names and event details are attacker-influenced,
@@ -128,4 +129,13 @@ func split(total int, weights []int) []int {
 		used += out[i]
 	}
 	return out
+}
+
+// protectedList joins the protected ports with their labels, cleaned for terminal output.
+func protectedList(st model.Status) string {
+	ports := make([]string, len(st.Protected))
+	for i, p := range st.Protected {
+		ports[i] = clean(st.PortLabel(p))
+	}
+	return strings.Join(ports, ", ")
 }

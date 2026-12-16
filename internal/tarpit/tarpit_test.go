@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -25,7 +24,7 @@ import (
 	"github.com/efefdev/kapand/internal/model"
 )
 
-func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+func quiet() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 func baseCfg(modes ...string) config.Tarpit {
 	if len(modes) == 0 {
@@ -557,8 +556,8 @@ func TestBindFailure(t *testing.T) {
 	}
 	select {
 	case <-tp.Ready():
+		t.Fatal("Ready must stay open after a failed Run")
 	default:
-		t.Fatal("Ready must be closed after a failed Run")
 	}
 }
 
@@ -572,14 +571,30 @@ func TestBindErrorHints(t *testing.T) {
 	}
 }
 
-func TestOddConfigDoesNotCrash(t *testing.T) {
-	cfg := config.Tarpit{Traps: []config.Trap{{Port: 0, Mode: "bogus"}}}
-	tp, ports := start(t, cfg, nil)
-	c := dial(t, ports[0], "")
-	waitActive(t, tp, 1)
-	_ = c
-	if cs := tp.Conns(); cs[0].Mode != "drip" {
-		t.Fatalf("unknown mode should fall back to drip, got %q", cs[0].Mode)
+func TestInvalidConfigRejected(t *testing.T) {
+	cases := map[string]func(*config.Tarpit){
+		"mode":      func(c *config.Tarpit) { c.Traps[0].Mode = "bogus" },
+		"max_conns": func(c *config.Tarpit) { c.MaxConns = 0 },
+		"per_ip":    func(c *config.Tarpit) { c.MaxPerIP = 0 },
+		"interval":  func(c *config.Tarpit) { c.Interval = 0 },
+		"max_hold":  func(c *config.Tarpit) { c.MaxHold = config.Duration(-time.Second) },
+		"pressure":  func(c *config.Tarpit) { c.PressureRatio = 0 },
+		"pressure2": func(c *config.Tarpit) { c.PressureRatio = 1.5 },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := baseCfg(config.ModeSSH)
+			mutate(&cfg)
+			tp := New(cfg, nil, quiet())
+			if err := tp.Run(context.Background()); err == nil {
+				t.Fatal("expected an error")
+			}
+			select {
+			case <-tp.Ready():
+				t.Fatal("Ready must stay open")
+			default:
+			}
+		})
 	}
 }
 

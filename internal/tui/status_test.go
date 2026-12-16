@@ -1,8 +1,13 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/charmbracelet/x/ansi"
+	"github.com/efefdev/kapand/internal/tui/loop"
 )
 
 func TestRenderStatusPlain(t *testing.T) {
@@ -105,5 +110,44 @@ func TestRenderStatusSanitises(t *testing.T) {
 	st.Grants[0].Client = "a\x1b[31mb"
 	if strings.ContainsRune(RenderStatus(st, 0, false), 0x1b) {
 		t.Error("client name escape leaked")
+	}
+}
+
+func TestRenderStatusProtectedLabels(t *testing.T) {
+	st := sampleStatus(0, 0)
+	st.ProtectedNames = map[string]string{"tcp/22": "ssh", "tcp/9999": "stale"}
+	out := RenderStatus(st, 0, false)
+	if !strings.Contains(out, "  protected     tcp/22 (ssh), tcp/443\n") {
+		t.Fatalf("labels missing:\n%s", out)
+	}
+}
+
+func TestDashboardHeaderShowsProtectedLabels(t *testing.T) {
+	d := newDashboard(context.Background(), fakeSource{})
+	d.width, d.height, d.have = 120, 30, true
+	d.st = sampleStatus(0, 0)
+	d.st.ProtectedNames = map[string]string{"tcp/22": "ssh"}
+	if h := ansi.Strip(d.header()); !strings.Contains(h, "protects tcp/22 (ssh), tcp/443") {
+		t.Fatalf("header = %q", h)
+	}
+}
+
+func TestExitError(t *testing.T) {
+	live, cancelled := context.Background(), func() context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}()
+	if err := exitError(live, loop.ErrInterrupted); !errors.Is(err, ErrInterrupted) {
+		t.Errorf("signal: err = %v", err)
+	}
+	if err := exitError(live, nil); err != nil {
+		t.Errorf("quit: err = %v", err)
+	}
+	if err := exitError(cancelled, context.Canceled); err != nil {
+		t.Errorf("cancel: err = %v", err)
+	}
+	if err := exitError(live, loop.ErrNotTerminal); !errors.Is(err, loop.ErrNotTerminal) {
+		t.Errorf("not a terminal: err = %v", err)
 	}
 }

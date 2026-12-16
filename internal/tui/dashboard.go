@@ -10,13 +10,13 @@ import (
 )
 
 const (
-	maxEvents  = 500
-	tickEvery  = time.Second
-	retryTicks = 2               // while unreachable, poll every 2nd tick
-	pollTimout = 3 * time.Second // a hung daemon must read as unreachable
-	wideCols   = 100
-	minCols    = 60
-	minRows    = 12
+	maxEvents   = 500
+	tickEvery   = time.Second
+	retryTicks  = 2               // while unreachable, poll every 2nd tick
+	pollTimeout = 3 * time.Second // a hung daemon must read as unreachable
+	wideCols    = 100
+	minCols     = 60
+	minRows     = 12
 )
 
 type pane int
@@ -95,7 +95,7 @@ func tickCmd() loop.Cmd {
 func (d dashboard) pollCmd() loop.Cmd {
 	ctx, src := d.ctx, d.src
 	return func() loop.Msg {
-		ctx, cancel := context.WithTimeout(ctx, pollTimout)
+		ctx, cancel := context.WithTimeout(ctx, pollTimeout)
 		defer cancel()
 		st, err := src.Status(ctx)
 		return statusMsg{st: st, err: err, at: time.Now()}

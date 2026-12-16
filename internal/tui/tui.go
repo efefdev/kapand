@@ -18,15 +18,23 @@ type Source interface {
 	Events(ctx context.Context) (<-chan events.Event, error)
 }
 
+// ErrInterrupted is returned by Run when a signal other than the user quitting ends the dashboard.
+var ErrInterrupted = loop.ErrInterrupted
+
 // Run shows the full-screen dashboard until the user quits or ctx is cancelled; transient daemon errors do not end it.
 func Run(ctx context.Context, src Source) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	err := loop.Run(ctx, newDashboard(ctx, src))
+	return exitError(ctx, loop.Run(ctx, newDashboard(ctx, src)))
+}
+
+func exitError(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, loop.ErrNotTerminal):
 		return fmt.Errorf("the dashboard needs an interactive terminal (%w); use kapan status instead", err)
-	case errors.Is(err, loop.ErrInterrupted), err != nil && ctx.Err() != nil:
+	case errors.Is(err, loop.ErrInterrupted):
+		return ErrInterrupted
+	case err != nil && ctx.Err() != nil:
 		return nil
 	}
 	return err

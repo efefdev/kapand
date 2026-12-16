@@ -11,7 +11,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -23,13 +23,7 @@ import (
 	"github.com/efefdev/kapand/internal/model"
 )
 
-// Defaults for zero or negative config values.
 const (
-	defaultMaxConns = 4096
-	defaultMaxPerIP = 8
-	defaultInterval = 10 * time.Second
-	defaultPressure = 0.8
-
 	// pressureRearm is the fill ratio below which another pressure event may fire.
 	pressureRearm = 0.8
 
@@ -105,7 +99,7 @@ type conn struct {
 	pending    []byte        // unsent tail of a partially written drip
 }
 
-// New builds a Tarpit; bus may be nil. Zero limits and unknown trap modes are replaced by defaults, not rejected.
+// New builds a Tarpit; bus may be nil. Run reports invalid limits or trap modes.
 func New(cfg config.Tarpit, bus *events.Bus, log *slog.Logger) *Tarpit {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -116,21 +110,6 @@ func New(cfg config.Tarpit, bus *events.Bus, log *slog.Logger) *Tarpit {
 		interval: cfg.Interval.D(),
 		maxHold:  cfg.MaxHold.D(),
 		pressure: cfg.PressureRatio,
-	}
-	if o.maxConns <= 0 {
-		o.maxConns = defaultMaxConns
-	}
-	if o.maxPerIP <= 0 {
-		o.maxPerIP = defaultMaxPerIP
-	}
-	if o.interval <= 0 {
-		o.interval = defaultInterval
-	}
-	if o.maxHold < 0 {
-		o.maxHold = 0
-	}
-	if o.pressure <= 0 {
-		o.pressure = defaultPressure
 	}
 	return &Tarpit{
 		cfg:   cfg,
@@ -145,7 +124,7 @@ func New(cfg config.Tarpit, bus *events.Bus, log *slog.Logger) *Tarpit {
 	}
 }
 
-// Ready is closed once Run has bound every listener, or has failed to.
+// Ready is closed once Run has bound every listener; if Run fails it returns the error and Ready stays open.
 func (t *Tarpit) Ready() <-chan struct{} { return t.ready }
 
 // Addrs returns the bound listener addresses in trap order; it is empty until Ready is closed.
@@ -183,7 +162,7 @@ func (t *Tarpit) Conns() []model.TarpitConn {
 		})
 	}
 	t.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].Since.Before(out[j].Since) })
+	slices.SortFunc(out, func(a, b model.TarpitConn) int { return a.Since.Compare(b.Since) })
 	return out
 }
 
@@ -201,9 +180,11 @@ func (t *Tarpit) Run(ctx context.Context) error {
 	if !t.running.CompareAndSwap(false, true) {
 		return errors.New("tarpit: Run called more than once")
 	}
+	if err := t.opts.validate(); err != nil {
+		return err
+	}
 	lns, err := t.bind(ctx)
 	if err != nil {
-		t.readyOnce.Do(func() { close(t.ready) })
 		return err
 	}
 	addrs := make([]net.Addr, len(lns))
@@ -238,6 +219,22 @@ func (t *Tarpit) Run(ctx context.Context) error {
 	return nil
 }
 
+func (o options) validate() error {
+	switch {
+	case o.maxConns < 1:
+		return fmt.Errorf("tarpit: max_conns must be at least 1 (got %d)", o.maxConns)
+	case o.maxPerIP < 1:
+		return fmt.Errorf("tarpit: max_per_ip must be at least 1 (got %d)", o.maxPerIP)
+	case o.interval <= 0:
+		return fmt.Errorf("tarpit: interval must be positive (got %s)", o.interval)
+	case o.maxHold < 0:
+		return fmt.Errorf("tarpit: max_hold must not be negative (got %s)", o.maxHold)
+	case !(o.pressure > 0 && o.pressure <= 1):
+		return fmt.Errorf("tarpit: pressure_ratio must be in (0, 1] (got %v)", o.pressure)
+	}
+	return nil
+}
+
 func (t *Tarpit) bind(ctx context.Context) ([]listener, error) {
 	lc := net.ListenConfig{
 		Control:   listenControl,
@@ -252,7 +249,8 @@ func (t *Tarpit) bind(ctx context.Context) ([]listener, error) {
 	for _, trap := range t.cfg.Traps {
 		mode, ok := parseMode(trap.Mode)
 		if !ok {
-			t.log.Warn("tarpit: unknown trap mode, using drip", "port", trap.Port, "mode", trap.Mode)
+			closeAll()
+			return nil, fmt.Errorf("tarpit: tcp/%d: unknown trap mode %q", trap.Port, trap.Mode)
 		}
 		// An empty Listen yields one dual-stack socket on [::], falling back to 0.0.0.0 without IPv6.
 		addr := net.JoinHostPort(t.cfg.Listen, strconv.Itoa(int(trap.Port)))
@@ -278,7 +276,7 @@ func parseMode(s string) (uint8, bool) {
 	case config.ModeDrip:
 		return modeDrip, true
 	}
-	return modeDrip, false
+	return 0, false
 }
 
 func bindError(port uint16, err error) error {

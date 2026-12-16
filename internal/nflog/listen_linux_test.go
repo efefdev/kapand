@@ -154,8 +154,7 @@ func send(t *testing.T, network, addr string, payload []byte) *net.UDPAddr {
 
 func TestListenIntegration(t *testing.T) {
 	installLogRule(t, testPort, testGroup)
-	var overruns int
-	l := startListener(t, Options{Group: testGroup, MaxPayload: 64, OnError: func(error) { overruns++ }})
+	l := startListener(t, Options{Group: testGroup, MaxPayload: 64})
 
 	t.Run("ipv4", func(t *testing.T) {
 		payload := []byte("knock-v4-\x00\x01\x02")

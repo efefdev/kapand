@@ -59,7 +59,7 @@ type Server struct {
 // NewServer returns a server that will listen on path. bus may be nil, in which case "subscribe" answers with an error.
 func NewServer(path string, backend Backend, bus *events.Bus, log *slog.Logger) *Server {
 	if log == nil {
-		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+		log = slog.New(slog.DiscardHandler)
 	}
 	return &Server{
 		path: path, backend: backend, bus: bus, log: log,

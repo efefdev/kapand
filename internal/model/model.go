@@ -114,12 +114,22 @@ type Counters struct {
 
 // Status is the snapshot served to `kapan status` and the TUI.
 type Status struct {
-	Version   string       `json:"version"`
-	Started   time.Time    `json:"started"`
-	Now       time.Time    `json:"now"`
-	Protected []PortSpec   `json:"protected"`
-	Grants    []Grant      `json:"grants"`
-	Tarpit    []TarpitConn `json:"tarpit"`
-	TarpitMax int          `json:"tarpit_max"`
-	Counters  Counters     `json:"counters"`
+	Version   string     `json:"version"`
+	Started   time.Time  `json:"started"`
+	Now       time.Time  `json:"now"`
+	Protected []PortSpec `json:"protected"`
+	// ProtectedNames maps a PortSpec string such as "tcp/22" to its configured label.
+	ProtectedNames map[string]string `json:"protected_names,omitempty"`
+	Grants         []Grant           `json:"grants"`
+	Tarpit         []TarpitConn      `json:"tarpit"`
+	TarpitMax      int               `json:"tarpit_max"`
+	Counters       Counters          `json:"counters"`
+}
+
+// PortLabel returns "tcp/22 (ssh)" for a labelled port and "tcp/22" otherwise.
+func (s Status) PortLabel(p PortSpec) string {
+	if name := s.ProtectedNames[p.String()]; name != "" {
+		return p.String() + " (" + name + ")"
+	}
+	return p.String()
 }

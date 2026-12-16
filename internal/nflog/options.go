@@ -9,18 +9,15 @@ import (
 type Options struct {
 	// Group is the NFLOG group number the nftables rule logs to.
 	Group uint16
-	// MaxPayload is the largest UDP payload accepted; 0 means DefaultMaxPayload.
+	// MaxPayload is the largest UDP payload accepted; 0 means 1024.
 	MaxPayload int
 	// Logger receives rate-limited operational messages. nil discards them.
 	Logger *slog.Logger
-	// OnError, if set, receives receive-side errors that did not stop the listener, unthrottled, so it must be cheap.
-	OnError func(error)
 	// OnReady, if set, is called once after the group is bound.
 	OnReady func()
 }
 
-// DefaultMaxPayload is the MaxPayload used when Options.MaxPayload is 0.
-const DefaultMaxPayload = 1024
+const defaultMaxPayload = 1024
 
 const maxUDPPayload = 65507
 
@@ -31,7 +28,7 @@ var ErrPermission = errors.New("nflog: permission denied: binding an NFLOG group
 func (o Options) maxPayload() (int, error) {
 	switch {
 	case o.MaxPayload == 0:
-		return DefaultMaxPayload, nil
+		return defaultMaxPayload, nil
 	case o.MaxPayload < 0 || o.MaxPayload > maxUDPPayload:
 		return 0, errors.New("nflog: MaxPayload out of range")
 	}

@@ -4,6 +4,7 @@ package events
 
 import (
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,6 +28,17 @@ const (
 	ConfigReloaded Kind = "config_reloaded"
 	Error          Kind = "error"
 )
+
+var kinds = []Kind{
+	DaemonStarted, DaemonStopping, GrantIssued, GrantRevoked, SPARejected, SPAReplay,
+	TarpitOpened, TarpitClosed, TarpitPressure, ConfigReloaded, Error,
+}
+
+// Kinds returns every event kind.
+func Kinds() []Kind { return slices.Clone(kinds) }
+
+// Valid reports whether k is a known event kind.
+func (k Kind) Valid() bool { return slices.Contains(kinds, k) }
 
 // Event is one occurrence; only fields relevant to Kind are set.
 type Event struct {
