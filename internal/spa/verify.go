@@ -2,6 +2,9 @@ package spa
 
 import (
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"sync/atomic"
@@ -14,9 +17,9 @@ import (
 // replaySlack pads the replay retention to absorb timestamp rounding and clock skew between concurrent Verify calls.
 const replaySlack = 5 * time.Second
 
-// ReplayCapacity bounds the replay cache. Reaching it means a registered key is being abused, so insertion fails closed.
-// It is exported so the config validator can reject rate_limit/time_window combinations that reach it.
-const ReplayCapacity = 1 << 16
+// ReplayCapacity bounds the replay cache, about 34 MiB when full (135 bytes per entry). Reaching it means a registered key is being abused,
+// so insertion fails closed. It is exported so the config validator can reject rate_limit/time_window combinations that reach it.
+const ReplayCapacity = 1 << 18
 
 // Options are the verification policy. Verifier applies no defaults: a zero TimeWindow rejects practically every packet.
 type Options struct {
@@ -38,7 +41,7 @@ type Decision struct {
 
 // Verifier checks knock packets against the registered clients and the policy. It is safe for concurrent use.
 type Verifier struct {
-	priv   keys.PrivateKey
+	priv   *keys.PrivateKey // a pointer, so formatting a Verifier prints an address, never the key
 	pub    keys.PublicKey
 	store  atomic.Pointer[keys.Store]
 	opts   atomic.Pointer[Options]
@@ -47,15 +50,28 @@ type Verifier struct {
 
 // NewVerifier returns a verifier for packets addressed to server.
 func NewVerifier(server keys.PrivateKey, store *keys.Store, opts Options) *Verifier {
+	start := time.Now()
+	if opts.Now != nil {
+		start = opts.Now()
+	}
 	v := &Verifier{
-		priv:   server,
+		priv:   &server,
 		pub:    server.Public(),
-		replay: NewReplayCache(0, ReplayCapacity),
+		replay: NewReplayCache(ReplayCapacity, start),
 	}
 	v.store.Store(store)
 	v.SetOptions(opts)
 	return v
 }
+
+// Format prints the server's public key only.
+func (v *Verifier) Format(f fmt.State, _ rune) { io.WriteString(f, v.String()) }
+
+// String prints the server's public key only.
+func (v *Verifier) String() string { return "spa.Verifier{server: " + v.pub.String() + "}" }
+
+// LogValue keeps the private key out of structured logs.
+func (v *Verifier) LogValue() slog.Value { return slog.StringValue(v.String()) }
 
 // SetStore replaces the client registry, e.g. after a config reload. A nil
 // store rejects every client.
@@ -64,13 +80,11 @@ func (v *Verifier) SetStore(s *keys.Store) { v.store.Store(s) }
 // SetOptions replaces the policy, e.g. after a config reload.
 func (v *Verifier) SetOptions(o Options) {
 	o.Protected = slices.Clone(o.Protected)
-	// Raise retention before publishing a wider window, so no entry is outlived by a packet it must reject.
-	v.replay.raiseRetain(replayRetention(o.TimeWindow))
 	v.opts.Store(&o)
 }
 
-// ReplayRetention is how long an accepted knock stays in the replay cache for
-// a given time window.
+// ReplayRetention is the longest an accepted knock stays in the replay cache for a given time window
+// while the wall clock runs forward: until its timestamp is older than the window plus slack.
 func ReplayRetention(window time.Duration) time.Duration { return replayRetention(window) }
 
 func replayRetention(window time.Duration) time.Duration {
@@ -93,7 +107,7 @@ func (v *Verifier) Verify(src netip.Addr, packet []byte) (Decision, error) {
 	}
 	src = src.Unmap().WithZone("")
 
-	clientKey, eph, payload, err := openNoise(v.priv, v.pub, packet)
+	clientKey, eph, payload, err := openNoise(*v.priv, v.pub, packet)
 	if err != nil {
 		return Decision{}, err
 	}
@@ -120,27 +134,26 @@ func (v *Verifier) Verify(src netip.Addr, packet []byte) (Decision, error) {
 		return fail(ErrStale, req.Port, "clock difference "+skew.Round(time.Second).String())
 	}
 
-	fresh, err := v.replay.Add(eph, now)
-	if err != nil {
-		return fail(ErrReplayCacheFull, req.Port, "")
-	}
-	if !fresh {
-		return fail(ErrReplay, req.Port, "")
-	}
-
+	// Stateless checks first: only a packet that will be granted may use up its replay entry.
 	if !slices.Contains(o.Protected, req.Port) {
 		return fail(ErrNotProtected, req.Port, req.Port.String())
 	}
 	if !slices.Contains(client.Allow, req.Port) {
 		return fail(ErrNotPermitted, req.Port, req.Port.String())
 	}
-
 	if req.BindAddr.IsValid() {
 		if req.BindAddr != src {
 			return fail(ErrBindMismatch, req.Port, "packet bound to "+req.BindAddr.String()+", received from "+src.String())
 		}
 	} else if o.RequireBindIP {
 		return fail(ErrBindRequired, req.Port, "")
+	}
+
+	switch err := v.replay.Add(eph, req.Time, now, o.TimeWindow); {
+	case errors.Is(err, ErrStale):
+		return fail(ErrStale, req.Port, "sent before the server started, or not newer than knocks it has already forgotten")
+	case err != nil:
+		return fail(err, req.Port, "")
 	}
 
 	return Decision{

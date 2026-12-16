@@ -1,10 +1,15 @@
 package spa
 
 import (
+	"bytes"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -61,7 +66,10 @@ allow = ["tcp/22"]`,
 		Protected:    []model.PortSpec{ssh, wireguard, {Proto: model.TCP, Port: 443}},
 		Now:          func() time.Time { return f.now },
 	}
+	// Created an hour earlier, so the start guard does not refuse packets stamped testTime.
+	f.now = testTime.Add(-time.Hour)
 	f.verifer = NewVerifier(f.server, f.store, f.opts)
+	f.now = testTime
 	return f
 }
 
@@ -200,7 +208,7 @@ func TestVerifyReplay(t *testing.T) {
 		t.Fatalf("second Verify: %v", err)
 	}
 	f.now = f.now.Add(f.opts.TimeWindow)
-	if _, err := f.verifer.Verify(netip.MustParseAddr("192.0.2.99"), pkt); !errors.Is(err, ErrReplay) {
+	if _, err := f.verifer.Verify(src4, pkt); !errors.Is(err, ErrReplay) {
 		t.Fatalf("replay at window edge: %v", err)
 	}
 	f.now = f.now.Add(time.Second)
@@ -231,12 +239,106 @@ func TestVerifyStaleNotRecorded(t *testing.T) {
 func TestVerifyReplayAcrossRefusals(t *testing.T) {
 	f := newFixture(t)
 	pkt := f.seal(t, f.phone, Request{Port: wireguard})
-	if _, err := f.verifer.Verify(src4, pkt); !errors.Is(err, ErrNotPermitted) {
-		t.Fatal(err)
+	for range 2 {
+		if _, err := f.verifer.Verify(src4, pkt); !errors.Is(err, ErrNotPermitted) {
+			t.Fatal(err)
+		}
+	}
+	if n := f.verifer.replay.Len(); n != 0 {
+		t.Fatalf("a refused packet used up a replay entry (len %d)", n)
+	}
+}
+
+// An observer who injects a copy of a bound knock from its own address first must not burn the client's packet.
+func TestVerifyInjectedBoundCopyDoesNotBurnEntry(t *testing.T) {
+	f := newFixture(t)
+	pkt := f.seal(t, f.laptop, Request{Port: ssh, BindAddr: src4})
+	if _, err := f.verifer.Verify(netip.MustParseAddr("203.0.113.66"), pkt); !errors.Is(err, ErrBindMismatch) {
+		t.Fatalf("injected copy: %v", err)
+	}
+	d, err := f.verifer.Verify(src4, pkt)
+	if err != nil || d.Addr != src4 {
+		t.Fatalf("original after the injected copy: %+v, %v", d, err)
 	}
 	if _, err := f.verifer.Verify(src4, pkt); !errors.Is(err, ErrReplay) {
+		t.Fatalf("second original: %v", err)
+	}
+}
+
+func TestVerifyClockStepBack(t *testing.T) {
+	f := newFixture(t)
+	pkt := f.seal(t, f.laptop, Request{Port: ssh})
+	if _, err := f.verifer.Verify(src4, pkt); err != nil {
 		t.Fatal(err)
 	}
+	// Two minutes later the entry is gone; then the clock steps back so the packet is fresh by its timestamp again.
+	f.now = testTime.Add(2 * time.Minute)
+	if _, err := f.verifer.Verify(src4, f.seal(t, f.laptop, Request{Port: ssh})); err != nil {
+		t.Fatal(err)
+	}
+	f.now = testTime.Add(10 * time.Second)
+	if _, err := f.verifer.Verify(src4, pkt); !errors.Is(err, ErrStale) {
+		t.Fatalf("replay after a backwards clock step: %v, want ErrStale", err)
+	}
+	if _, err := f.verifer.Verify(src4, f.seal(t, f.laptop, Request{Port: ssh})); err != nil {
+		t.Fatalf("new knock after the step: %v", err)
+	}
+}
+
+func TestVerifyWindowShrink(t *testing.T) {
+	f := newFixture(t)
+	pkt := f.seal(t, f.laptop, Request{Port: ssh})
+	if _, err := f.verifer.Verify(src4, pkt); err != nil {
+		t.Fatal(err)
+	}
+	narrow := f.opts
+	narrow.TimeWindow = 5 * time.Second
+	f.verifer.SetOptions(narrow)
+	f.now = testTime.Add(20 * time.Second)
+	if _, err := f.verifer.Verify(src4, f.seal(t, f.laptop, Request{Port: ssh})); err != nil {
+		t.Fatal(err)
+	}
+	f.verifer.SetOptions(f.opts)
+	if _, err := f.verifer.Verify(src4, pkt); !errors.Is(err, ErrStale) {
+		t.Fatalf("replay after shrinking and widening the window: %v, want ErrStale", err)
+	}
+}
+
+func TestVerifyRestartGuard(t *testing.T) {
+	f := newFixture(t)
+	pkt := f.seal(t, f.laptop, Request{Port: ssh, Time: testTime.Add(-2 * time.Second)})
+	restarted := NewVerifier(f.server, f.store, f.opts)
+	if _, err := restarted.Verify(src4, pkt); !errors.Is(err, ErrStale) {
+		t.Fatalf("knock stamped before the start: %v, want ErrStale", err)
+	}
+	f.now = testTime.Add(time.Second)
+	if _, err := restarted.Verify(src4, f.seal(t, f.laptop, Request{Port: ssh})); err != nil {
+		t.Fatalf("knock after the start: %v", err)
+	}
+}
+
+func TestVerifierNeverPrintsPrivateKey(t *testing.T) {
+	f := newFixture(t)
+	secrets := []string{hex.EncodeToString(f.server[:]), f.server.Encode(), fmt.Sprintf("%v", [32]byte(f.server)), fmt.Sprintf("%#v", [32]byte(f.server))}
+	var outs []string
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%x"} {
+		outs = append(outs, fmt.Sprintf(verb, f.verifer))
+	}
+	type holder struct{ v *Verifier }
+	outs = append(outs, fmt.Sprintf("%+v", holder{f.verifer}), fmt.Sprintf("%#v", holder{f.verifer}))
+	var buf bytes.Buffer
+	for _, h := range []slog.Handler{slog.NewTextHandler(&buf, nil), slog.NewJSONHandler(&buf, nil)} {
+		slog.New(h).Info("x", "verifier", f.verifer)
+	}
+	outs = append(outs, buf.String())
+	for _, out := range outs {
+		for _, s := range secrets {
+			if strings.Contains(out, s) {
+				t.Fatalf("private key leaked in %q", out)
+			}
+		}
+	}
+	t.Log(outs[0])
 }
 
 func TestVerifyWindowIncreaseKeepsReplayEntries(t *testing.T) {
@@ -382,4 +484,23 @@ func TestVerifyConcurrent(t *testing.T) {
 	if accepted.Load() != int64(len(pkts)) || replayed.Load() != int64(len(pkts)*(workers-1)) {
 		t.Fatalf("accepted %d replayed %d", accepted.Load(), replayed.Load())
 	}
+}
+
+func BenchmarkVerify(b *testing.B) {
+	f := newFixture(b)
+	junk := make([]byte, PacketSize)
+	for i := range junk {
+		junk[i] = byte(i * 7)
+	}
+	stranger := f.seal(b, genKey(b), Request{Port: ssh})
+	b.Run("junk", func(b *testing.B) {
+		for b.Loop() {
+			f.verifer.Verify(src4, junk)
+		}
+	})
+	b.Run("unknown key", func(b *testing.B) {
+		for b.Loop() {
+			f.verifer.Verify(src4, stranger)
+		}
+	})
 }

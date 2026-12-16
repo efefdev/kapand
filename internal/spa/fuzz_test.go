@@ -70,14 +70,7 @@ max_grant = "5m"`,
 		f.Add(s, []byte{})
 	}
 	f.Fuzz(func(t *testing.T, pkt []byte, srcBytes []byte) {
-		v := NewVerifier(fuzzServer, store, Options{
-			TimeWindow:    30 * time.Second,
-			DefaultGrant:  30 * time.Second,
-			MaxGrant:      time.Hour,
-			Protected:     []model.PortSpec{ssh, wireguard},
-			RequireBindIP: len(srcBytes)%2 == 1,
-			Now:           func() time.Time { return testTime },
-		})
+		v := fuzzVerifier(store, len(srcBytes)%2 == 1)
 		src, _ := netip.AddrFromSlice(srcBytes)
 		d, err := v.Verify(src, pkt)
 		if err != nil {
@@ -92,6 +85,73 @@ max_grant = "5m"`,
 		}
 		if _, err := v.Verify(src, pkt); !errors.Is(err, ErrReplay) {
 			t.Fatalf("second verify: %v", err)
+		}
+	})
+}
+
+func fuzzVerifier(store *keys.Store, requireBind bool) *Verifier {
+	now := testTime.Add(-time.Hour)
+	v := NewVerifier(fuzzServer, store, Options{
+		TimeWindow:    30 * time.Second,
+		DefaultGrant:  30 * time.Second,
+		MaxGrant:      time.Hour,
+		Protected:     []model.PortSpec{ssh, wireguard},
+		RequireBindIP: requireBind,
+		Now:           func() time.Time { return now },
+	})
+	now = testTime
+	return v
+}
+
+// FuzzVerifyPayload seals fuzzed payload bytes with valid keys, so the payload decoder and the policy checks see them.
+func FuzzVerifyPayload(f *testing.F) {
+	store := writeStore(f, map[string]string{
+		"c": `public_key = "` + fuzzClient.Public().String() + `"
+allow = ["tcp/22", "udp/51820"]
+max_grant = "5m"`,
+	})
+	for _, r := range []Request{
+		{Port: ssh, Time: testTime},
+		{Port: wireguard, Duration: 600 * time.Second, Time: testTime, BindAddr: netip.MustParseAddr("192.0.2.1")},
+		{Port: ssh, Time: testTime, BindAddr: netip.MustParseAddr("2001:db8::1")},
+	} {
+		p, err := encodePayload(r)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(p[:], []byte{192, 0, 2, 1})
+		f.Add(p[:], netip.MustParseAddr("2001:db8::1").AsSlice())
+	}
+	f.Fuzz(func(t *testing.T, payload []byte, srcBytes []byte) {
+		var p [payloadSize]byte
+		copy(p[:], payload)
+		pkt := sealRaw(t, fuzzClient, fuzzServer.Public(), p[:])
+		o, oerr := Open(fuzzServer, pkt)
+		if oerr != nil {
+			if !errors.Is(oerr, ErrMalformed) {
+				t.Fatalf("Open of a sealed payload: %v", oerr)
+			}
+		} else if re, err := encodePayload(o.Request); err != nil || re != p {
+			t.Fatalf("opened request %+v does not re-encode to the payload: %v", o.Request, err)
+		}
+		v := fuzzVerifier(store, len(srcBytes)%2 == 1)
+		src, _ := netip.AddrFromSlice(srcBytes)
+		d, err := v.Verify(src, pkt)
+		if err != nil {
+			var ve *VerifyError
+			if !errors.As(err, &ve) || ve.Err == nil {
+				t.Fatalf("error is not a *VerifyError with a sentinel: %v", err)
+			}
+			if oerr == nil && errors.Is(err, ErrMalformed) && src.IsValid() {
+				t.Fatalf("Open accepted what Verify calls malformed: %v", err)
+			}
+			return
+		}
+		if oerr != nil {
+			t.Fatalf("Verify accepted a payload Open rejects: %v", oerr)
+		}
+		if d.Client != "c" || d.Port != o.Port || d.TTL < time.Second || d.TTL > 5*time.Minute || d.Addr != src.Unmap().WithZone("") {
+			t.Fatalf("bad decision %+v for %+v", d, o.Request)
 		}
 	})
 }

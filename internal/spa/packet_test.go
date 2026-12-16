@@ -312,9 +312,17 @@ func TestInteropIndependentNoise(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload, _ := encodePayload(req)
-	want := referenceNoiseX(t, clientPriv, serverPriv.Public(), ephPriv, payload[:])
+	if hex.EncodeToString(payload[:]) != "010106000016012c000000006b49d20020010db8000000000000000000000042" {
+		t.Fatalf("payload differs from Appendix A: %x", payload)
+	}
+	want := referenceNoiseX(t, []byte(Prologue), clientPriv, serverPriv.Public(), ephPriv, payload[:])
 	if !bytes.Equal(got, want) {
 		t.Fatalf("packet differs from reference implementation\n got %x\nwant %x", got, want)
+	}
+	// Appendix A of docs/PROTOCOL.md.
+	const vector = "7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14fbbd420f8cf9be04ebb4774c10626e613de36e3bca873328d343233bd7d70e38267d19a51285f5de1d9113f3e58fda63640c7dc99817df52febe2b489c43f26143ff8e12d35e458fedc803ab502acc4cfd1d64d09a45e5029f883bf16b1d1279"
+	if hex.EncodeToString(got) != vector {
+		t.Fatalf("packet differs from the published test vector\n got %x", got)
 	}
 
 	ephPub, _ := curve25519.X25519(ephPriv[:], curve25519.Basepoint)
@@ -332,7 +340,28 @@ func TestInteropIndependentNoise(t *testing.T) {
 
 func fill(b byte) [32]byte { return [32]byte(bytes.Repeat([]byte{b}, 32)) }
 
-func referenceNoiseX(t *testing.T, s keys.PrivateKey, rs keys.PublicKey, e [32]byte, payload []byte) []byte {
+// TestReferenceNoiseXVectors checks the reference implementation against flynn/noise's published vectors for Noise_X_25519_ChaChaPoly_BLAKE2s.
+func TestReferenceNoiseXVectors(t *testing.T) {
+	seq := func(start byte) [32]byte {
+		var b [32]byte
+		for i := range b {
+			b[i] = start + byte(i)
+		}
+		return b
+	}
+	s, rsPriv, e := keys.PrivateKey(seq(0x00)), keys.PrivateKey(seq(0x01)), seq(0x20)
+	for _, v := range []struct{ prologue, payload, want string }{
+		{"", "test_msg_0", "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254e933e249a2b9389d67db3718637dd177b70511492d1f0476ab4d5fd966c29305593cce12ffb7e757e59f61a6cf8b004c77e13ebf8bab668da83118e92ef7ef36200c950d49677914286b"},
+		{"notsecret", "", "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254e933e249a2b9389d67db3718637dd177b70511492d1f0476ab4d5fd966c29305587cfc935e18d8203d1bf8063842077af6b082f7be8dcc45df8cc97a3c73aec6"},
+	} {
+		got := referenceNoiseX(t, []byte(v.prologue), s, rsPriv.Public(), e, []byte(v.payload))
+		if hex.EncodeToString(got) != v.want {
+			t.Errorf("prologue %q payload %q:\n got %x\nwant %s", v.prologue, v.payload, got, v.want)
+		}
+	}
+}
+
+func referenceNoiseX(t *testing.T, prologue []byte, s keys.PrivateKey, rs keys.PublicKey, e [32]byte, payload []byte) []byte {
 	t.Helper()
 	newHash := func() hash.Hash { h, _ := blake2s.New256(nil); return h }
 	hashOf := func(parts ...[]byte) []byte {
@@ -375,7 +404,7 @@ func referenceNoiseX(t *testing.T, s keys.PrivateKey, rs keys.PublicKey, e [32]b
 	name := []byte("Noise_X_25519_ChaChaPoly_BLAKE2s")
 	h := bytes.Clone(name)
 	ck := bytes.Clone(name)
-	h = hashOf(h, []byte(Prologue))
+	h = hashOf(h, prologue)
 	h = hashOf(h, rs[:])
 
 	ePub := dh(e[:], curve25519.Basepoint)

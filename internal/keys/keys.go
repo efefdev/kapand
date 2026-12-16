@@ -64,7 +64,8 @@ func (k PrivateKey) Encode() string { return base64.StdEncoding.EncodeToString(k
 // String redacts the key so it cannot leak into logs or error messages.
 func (k PrivateKey) String() string { return "keys.PrivateKey(redacted)" }
 
-// Format redacts the key for every fmt verb, including %x and %d.
+// Format redacts the key for every fmt verb, including %x and %d. fmt cannot call it on an unexported struct field,
+// so a struct that holds a PrivateKey by value prints the raw bytes; hold it behind a pointer instead.
 func (k PrivateKey) Format(f fmt.State, _ rune) { io.WriteString(f, k.String()) }
 
 // MarshalText refuses, so a private key cannot be serialised by accident.

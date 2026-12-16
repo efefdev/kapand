@@ -6,102 +6,77 @@ import (
 )
 
 // ReplayCache remembers the ephemeral keys of accepted packets to detect replays.
-// Only authenticated packets are added, and Add fails rather than evict entries when full.
+// An entry is kept until its packet's own timestamp is outside the time window by the wall clock,
+// so neither a clock step nor a window change can make a forgotten packet fresh again: a packet
+// whose timestamp is not newer than every forgotten one is refused. Add fails rather than evict live entries when full.
 type ReplayCache struct {
-	mu     sync.Mutex
-	retain time.Duration
-	max    int
-	seen   map[[32]byte]time.Time
-	order  []replayEntry
+	mu      sync.Mutex
+	max     int
+	seen    map[[32]byte]int64   // id -> packet timestamp, unix seconds
+	buckets map[int64][][32]byte // packet timestamp -> ids
+	floor   int64                // packets with a timestamp at or below this are refused
+	swept   int64                // wall-clock second of the last sweep
 }
 
-type replayEntry struct {
-	id [32]byte
-	at time.Time
-}
-
-// NewReplayCache returns a cache that keeps each id for retain and holds at
-// most max unexpired ids. max below 1 is treated as 1.
-func NewReplayCache(retain time.Duration, max int) *ReplayCache {
+// NewReplayCache returns a cache holding at most max ids. Packets with a timestamp at or before start are refused,
+// so knocks captured before a restart cannot be replayed after it. max below 1 is treated as 1.
+func NewReplayCache(max int, start time.Time) *ReplayCache {
 	if max < 1 {
 		max = 1
 	}
-	return &ReplayCache{retain: retain, max: max, seen: make(map[[32]byte]time.Time)}
+	return &ReplayCache{
+		max:     max,
+		seen:    make(map[[32]byte]int64),
+		buckets: make(map[int64][][32]byte),
+		floor:   start.Unix(),
+	}
 }
 
-// Add records id as seen at now. fresh is false if id was already present and
-// unexpired. err is ErrReplayCacheFull when id is new but there is no room.
-func (c *ReplayCache) Add(id [32]byte, now time.Time) (fresh bool, err error) {
+// Add records id for a packet stamped ts, received at now with the given time window.
+// It returns ErrReplay if id is held, ErrStale if ts is not newer than every forgotten or pre-start packet,
+// and ErrReplayCacheFull if there is no room.
+func (c *ReplayCache) Add(id [32]byte, ts, now time.Time, window time.Duration) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.evictLocked(now)
-	if at, ok := c.seen[id]; ok && !c.expiredLocked(at, now) {
-		return false, nil
+	if s := now.Unix(); s != c.swept {
+		c.sweepLocked(now, window)
 	}
-	if _, ok := c.seen[id]; !ok && len(c.seen) >= c.max {
-		// Insertion order may differ from time order if the clock stepped back.
-		c.sweepLocked(now)
-		if len(c.seen) >= c.max {
-			return false, ErrReplayCacheFull
-		}
+	if _, ok := c.seen[id]; ok {
+		return ErrReplay
 	}
-	c.seen[id] = now
-	c.order = append(c.order, replayEntry{id: id, at: now})
-	if len(c.order) > 2*c.max {
-		c.compactLocked()
+	t := ts.Unix()
+	if t <= c.floor {
+		return ErrStale
 	}
-	return true, nil
+	if len(c.seen) >= c.max {
+		return ErrReplayCacheFull
+	}
+	c.seen[id] = t
+	c.buckets[t] = append(c.buckets[t], id)
+	return nil
 }
 
-// Len returns the number of ids held, including expired ones not yet evicted.
+// Len returns the number of ids held.
 func (c *ReplayCache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.seen)
 }
 
-// raiseRetain lengthens the retention period and never shortens it, so earlier entries outlive the packets they could match.
-func (c *ReplayCache) raiseRetain(d time.Duration) {
-	c.mu.Lock()
-	if d > c.retain {
-		c.retain = d
-	}
-	c.mu.Unlock()
-}
-
-func (c *ReplayCache) expiredLocked(at, now time.Time) bool { return now.Sub(at) > c.retain }
-
-func (c *ReplayCache) evictLocked(now time.Time) {
-	i := 0
-	for ; i < len(c.order); i++ {
-		e := c.order[i]
-		if !c.expiredLocked(e.at, now) {
-			break
+// sweepLocked forgets packets that are stale under window at now and raises the floor past them.
+func (c *ReplayCache) sweepLocked(now time.Time, window time.Duration) {
+	c.swept = now.Unix()
+	limit := now.Add(-window - replaySlack).Unix()
+	for t, ids := range c.buckets {
+		if t >= limit {
+			continue
 		}
-		if at, ok := c.seen[e.id]; ok && at.Equal(e.at) {
-			delete(c.seen, e.id)
-		}
-	}
-	if i > 0 {
-		c.order = append(c.order[:0:0], c.order[i:]...)
-	}
-}
-
-func (c *ReplayCache) sweepLocked(now time.Time) {
-	for id, at := range c.seen {
-		if c.expiredLocked(at, now) {
+		for _, id := range ids {
 			delete(c.seen, id)
 		}
-	}
-	c.compactLocked()
-}
-
-func (c *ReplayCache) compactLocked() {
-	kept := make([]replayEntry, 0, len(c.seen))
-	for _, e := range c.order {
-		if at, ok := c.seen[e.id]; ok && at.Equal(e.at) {
-			kept = append(kept, e)
+		delete(c.buckets, t)
+		if t > c.floor {
+			c.floor = t
 		}
 	}
-	c.order = kept
 }

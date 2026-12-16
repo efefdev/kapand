@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -92,7 +93,7 @@ type clientFile struct {
 // LoadDir reads every *.toml file directly inside dir, in name order. A missing directory is an error,
 // and any bad file fails the whole load so a reload keeps the previous store.
 func LoadDir(dir string) (*Store, error) {
-	if err := checkNotWritableByOthers(dir); err != nil {
+	if err := checkKeyPath(dir, true); err != nil {
 		return nil, err
 	}
 	entries, err := os.ReadDir(dir)
@@ -107,7 +108,7 @@ func LoadDir(dir string) (*Store, error) {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		fi, err := os.Stat(path)
+		fi, err := os.Lstat(path)
 		if err != nil {
 			return nil, fmt.Errorf("keys: %w", err)
 		}
@@ -133,20 +134,32 @@ func LoadDir(dir string) (*Store, error) {
 	return s, nil
 }
 
-// checkNotWritableByOthers rejects group- or world-writable key files, which would let anyone add a key.
-func checkNotWritableByOthers(path string) error {
-	fi, err := os.Stat(path)
+// checkKeyPath rejects symlinks, files others can modify, and files owned by anyone but root or this process's user,
+// any of which would let someone else enrol a key.
+func checkKeyPath(path string, dir bool) error {
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return fmt.Errorf("keys: %w", err)
 	}
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("keys: %s is a symbolic link; put the real file there", path)
+	case dir && !fi.IsDir():
+		return fmt.Errorf("keys: %s is not a directory", path)
+	case !dir && !fi.Mode().IsRegular():
+		return fmt.Errorf("keys: %s is not a regular file", path)
+	}
 	if perm := fi.Mode().Perm(); perm&0o022 != 0 {
 		return fmt.Errorf("keys: %s has mode %04o, which lets group or others modify it; run: chmod go-w %s", path, perm, path)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != 0 && int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("keys: %s is owned by uid %d; it must be owned by root; run: chown root %s", path, st.Uid, path)
 	}
 	return nil
 }
 
 func loadClientFile(path string) (Client, error) {
-	if err := checkNotWritableByOthers(path); err != nil {
+	if err := checkKeyPath(path, false); err != nil {
 		return Client{}, err
 	}
 	f, err := os.Open(path)

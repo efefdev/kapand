@@ -216,3 +216,44 @@ allow = ["tcp/22"]`
 		}
 	})
 }
+
+func TestLoadDirRejectsSymlinksAndForeignOwners(t *testing.T) {
+	k := mustGenerate(t).Public().String()
+	body := `public_key = "` + k + `"
+allow = ["tcp/22"]`
+
+	t.Run("file symlink", func(t *testing.T) {
+		src := writeFiles(t, map[string]string{"real.conf": body})
+		dir := writeFiles(t, nil)
+		if err := os.Symlink(filepath.Join(src, "real.conf"), filepath.Join(dir, "a.toml")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("dir symlink", func(t *testing.T) {
+		real := writeFiles(t, map[string]string{"a.toml": body})
+		link := filepath.Join(t.TempDir(), "keys.d")
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadDir(link); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("foreign owner", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("needs root to give a file away")
+		}
+		for _, target := range []string{"a.toml", "."} {
+			dir := writeFiles(t, map[string]string{"a.toml": body})
+			if err := os.Chown(filepath.Join(dir, target), 12345, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "owned by uid 12345") {
+				t.Fatalf("%s: err = %v", target, err)
+			}
+		}
+	})
+}
