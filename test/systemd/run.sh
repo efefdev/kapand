@@ -48,7 +48,7 @@ docker run --rm -v "$root":/src -v "$work":/out -v kapand-gomod:/go/pkg/mod \
 docker build -q --build-arg BASE_IMAGE="$BASE_IMAGE" -t "$IMAGE" - >/dev/null <<'EOF'
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+RUN apt-get -o Acquire::Retries=5 update -qq && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq \
     systemd systemd-sysv nftables iproute2 >/dev/null && rm -rf /var/lib/apt/lists/*
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
