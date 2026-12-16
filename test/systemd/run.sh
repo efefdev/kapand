@@ -7,6 +7,9 @@
 set -eu
 
 IMAGE=kapand-systemd-test
+# Docker Hub mirrors avoid anonymous pull limits on shared CI runners.
+GO_IMAGE=${GO_IMAGE:-mirror.gcr.io/library/golang:1.26}
+BASE_IMAGE=${BASE_IMAGE:-mirror.gcr.io/library/ubuntu:24.04}
 NAME=kapand-systemd-test-$$
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 work="$(mktemp -d)"
@@ -40,10 +43,11 @@ reboot()  { docker restart -t 20 "$NAME" >/dev/null; booted || fail "container d
 
 say "building binaries and the systemd image"
 docker run --rm -v "$root":/src -v "$work":/out -v kapand-gomod:/go/pkg/mod \
-	-v kapand-gocache:/root/.cache/go-build -w /src -e CGO_ENABLED=0 golang:1.26 \
+	-v kapand-gocache:/root/.cache/go-build -w /src -e CGO_ENABLED=0 "$GO_IMAGE" \
 	go build -trimpath -buildvcs=false -o /out/ ./cmd/kapand ./cmd/kapan ./test/e2e/listener
-docker build -q -t "$IMAGE" - >/dev/null <<'EOF'
-FROM ubuntu:24.04
+docker build -q --build-arg BASE_IMAGE="$BASE_IMAGE" -t "$IMAGE" - >/dev/null <<'EOF'
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     systemd systemd-sysv nftables iproute2 >/dev/null && rm -rf /var/lib/apt/lists/*
 STOPSIGNAL SIGRTMIN+3
